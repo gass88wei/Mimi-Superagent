@@ -61,7 +61,7 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             dict(kind="enqueued", request_id=1, ordinal=1, at=2.2),
             dict(kind="network", request_id=2, request=2.3, upload_end=2.7, at=3),
             dict(kind="receipt", request_id=1, action_id=1, ok=True, down=1.5, at=4),
-            dict(kind="network", request_id=1, parsed=5, request=0.5, at=6),
+            dict(kind="network", request_id=1, completed_at=4.9, parsed=5, request=0.5, at=6),
             dict(kind="reconciled", request_id=1, at=5.2),
             dict(kind="promoted", request_id=2, predecessor=1, at=5.3),
             dict(kind="post", request_id=2, action_id=2, at=5.4),
@@ -82,6 +82,16 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(check(*queued)["successor_dispatches_before_both"], 1)
         del queued[4]["upload_end"]
         self.assertEqual(check(*queued)["overlap"], "UNVERIFIED")
+        late = normal.copy()
+        late[6] = dict(normal[6], completed_at=2.2)
+        evidence = check(*late)
+        self.assertEqual(evidence["successor_dispatches_before_both"], 0)
+        self.assertEqual(evidence["successor_sends_before_completion"], 0)
+        self.assertEqual(evidence["successor_sends_before_both"], 0)
+        self.assertEqual(evidence["successor_sends_before_l1"], 1)
+        del late[6]["completed_at"]
+        late[4] = dict(late[4], upload_end=4.8, at=5)
+        self.assertEqual(check(*late)["overlap"], "UNVERIFIED")
         early = normal[:-1] + [dict(normal[-1], at=3)]
         self.assertIn("premature_successor_input", check(*early)["violations"])
         double = normal + [dict(normal[2], request_id=3, at=2.2)]

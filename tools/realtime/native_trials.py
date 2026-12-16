@@ -276,7 +276,7 @@ def concurrency_evidence(rows):
             receipts[key] = row
 
     before_receipt = before_tail = before_both = queued = 0
-    dispatch_overlap = response_overlap = missing_transport = 0
+    dispatch_overlap = response_overlap = missing_transport = missing_completion = 0
     for item in admitted:
         if any(key[0] == item["request_id"] and key in receipts
                and post.get("ordinal", -1) < item.get("ordinal", -1)
@@ -335,8 +335,11 @@ def concurrency_evidence(rows):
                 continue
             # request is recorded BEFORE URLSession.resume(). Distinguish
             # dispatch from confirmed upload and from a local protocol reply.
-            if parent in parsed:
-                gate = min(ack["at"], parsed[parent])
+            completed = completion_start.get(parent)
+            if completed is None:
+                missing_completion += 1
+            else:
+                gate = min(ack["at"], completed)
                 dispatch_overlap += int(dispatch < gate)
                 if child in headers:
                     response_overlap += int(dispatch <= headers[child] < gate)
@@ -345,9 +348,9 @@ def concurrency_evidence(rows):
                 missing_transport += 1
                 continue
             before_receipt += int(sent < ack["at"])
-            if parent in parsed:
-                before_tail += int(sent < parsed[parent])
-                before_both += int(sent < min(ack["at"], parsed[parent]))
+            if completed is not None:
+                before_tail += int(sent < completed)
+                before_both += int(sent < min(ack["at"], completed))
     for (rid, _), row in posts.items():
         if row.get("early") and (rid not in grants or "predecessor" not in starts.get(rid, {})):
             violations.append("orphan_early_input")
@@ -357,9 +360,10 @@ def concurrency_evidence(rows):
         successor_sends_before_completion=before_tail, successor_sends_before_both=before_both,
         successor_dispatches_before_both=dispatch_overlap,
         successor_responses_before_both=response_overlap, missing_upload_evidence=missing_transport,
+        missing_completion_evidence=missing_completion,
         lookahead_attempts=sum(map(len, children.values())), violations=violations,
         overlap=("INVALID" if violations else "OBSERVED" if (before_receipt or before_tail)
-                 else "UNVERIFIED" if missing_transport else "NOT_OBSERVED"),
+                 else "UNVERIFIED" if missing_transport or missing_completion else "NOT_OBSERVED"),
     )
 
 
