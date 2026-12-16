@@ -40,8 +40,10 @@ class TargetWindow: NSWindow {
 class Board: NSView, SCStreamOutput, SCStreamDelegate {
   // Pixel-only trials advance on the first click, including a miss.
   var shapes = [(image:NSImage, mask:Data, witness:CGRect)]()
-  func loadShapes(_ directory: URL) throws {
-    for id in 1...42 {
+  var traceDirectory: URL?
+  let writer = DispatchQueue(label:"mimi.trace.frames")
+  func loadShapes(_ directory: URL, count:Int = 42) throws {
+    for id in 1...count {
       let base = directory.appendingPathComponent(String(id))
       let mask = try Data(contentsOf:base.appendingPathExtension("bgra"))
       guard mask.count == 640*640*4, let image = NSImage(contentsOf:base.appendingPathExtension("png")),
@@ -101,6 +103,41 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
       visible["scale"] = display.backingScaleFactor
       visible["moving"] = moving ? 1 : 0
     }
+    if let dest = traceDirectory, let window, let display = window.screen,
+       let id = display.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32,
+       let mode = CGDisplayCopyDisplayMode(id) {
+      let frame = window.frame
+      visible["origin_x"] = frame.minX - display.frame.minX
+      visible["origin_y"] = display.frame.maxY - frame.maxY
+      visible["screen_w"] = mode.width
+      visible["screen_h"] = mode.height
+      visible["pixel_w"] = mode.pixelWidth
+      visible["pixel_h"] = mode.pixelHeight
+      visible["scale"] = display.backingScaleFactor
+      visible["mode"] = mode.ioDisplayModeID
+      visible["window_w"] = frame.width
+      visible["window_h"] = frame.height
+      let w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image)
+      let stride = CVPixelBufferGetBytesPerRow(image)
+      let bytes = Data(bytes:pix,count:stride*h)
+      let path = dest.appendingPathComponent("frame-\(turn).png")
+      writer.async {
+        let rep = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:w,pixelsHigh:h,bitsPerSample:8,
+          samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,
+          bitmapFormat:[.alphaNonpremultiplied],bytesPerRow:stride,bitsPerPixel:32)!
+        bytes.copyBytes(to:rep.bitmapData!,count:bytes.count)
+        let rgba=rep.bitmapData!
+        for y in 0..<h {
+          for x in 0..<w {
+            let i=y*stride+x*4
+            let blue=rgba[i]
+            rgba[i]=rgba[i+2]
+            rgba[i+2]=blue
+          }
+        }
+        try? rep.representation(using:.png,properties:[:])?.write(to:path,options:.atomic)
+      }
+    }
     emit("visible", visible)
   }
 
@@ -123,6 +160,19 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
   override var acceptsFirstResponder: Bool { true }
   override func keyDown(with event: NSEvent) {
     if event.keyCode == 53 { finish("aborted") }
+  }
+  override func mouseMoved(with event:NSEvent) {
+    traceEvent(event,kind:"move")
+  }
+  override func mouseUp(with event:NSEvent) {
+    traceEvent(event,kind:"up")
+  }
+  func traceEvent(_ event:NSEvent,kind:String) {
+    guard traceDirectory != nil, !finished, turn>0 else { return }
+    let p = convert(event.locationInWindow,from:nil)
+    guard bounds.contains(p) else { return }
+    emit(kind,["case":turn,"input":event.timestamp,"x":p.x,"y":p.y,
+               "source":event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) ?? -1])
   }
   func setup() {
     side = Int(bounds.width * window!.backingScaleFactor)
@@ -161,6 +211,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
   func finish(_ why: String) {
     if finished { return }
     finished = true
+    if traceDirectory != nil { writer.sync {} }
     emit(why, ["hits": hits, "misses": misses, "turn": turn, "deadline": deadline])
     if why == "complete" {
       drawTile(-1)
@@ -243,6 +294,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
       }
       let blue = shapes[turn-1].mask[(Int(p.y)*640+Int(p.x))*4] > 205
       if blue { hits += 1 } else { misses += 1 }
+      if traceDirectory != nil { traceEvent(event,kind:"input_source") }
       emit("down",["case":turn, "x":p.x, "y":p.y, "correct":blue,
                    "shown":shown, "down":now, "input":event.timestamp])
       next()
@@ -310,6 +362,15 @@ window.title = "Mimi Visual Reaction"
 let board = Board(frame: NSRect(origin: .zero, size: rect.size))
 board.seed = UInt64(CommandLine.arguments[1])!
 let mode = CommandLine.arguments.dropFirst(2).first
+if mode == "--trace-shapes" {
+  guard CommandLine.arguments.count == 6,
+        let n=Int(CommandLine.arguments[4]), n>0 else { exit(2) }
+  let dest=URL(fileURLWithPath:CommandLine.arguments[5])
+  try FileManager.default.createDirectory(at:dest,withIntermediateDirectories:false)
+  board.traceDirectory=dest
+  window.acceptsMouseMovedEvents=true
+  try board.loadShapes(URL(fileURLWithPath:CommandLine.arguments[3]),count:n)
+}
 if mode == "--shapes" {
   guard CommandLine.arguments.count == 4 else { exit(2) }
   try board.loadShapes(URL(fileURLWithPath:CommandLine.arguments[3]))
