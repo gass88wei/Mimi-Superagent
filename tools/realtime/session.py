@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from .benchmark import Trace
 from .fusion import stop_requested
+from .remote_asr import RemoteTurn
 
 
 class Session:
@@ -56,11 +57,16 @@ class Session:
         self.pending = None
         self.task = None
 
+    async def discard_speech(self):
+        turn, self.speech = self.speech, None
+        if isinstance(turn, RemoteTurn):
+            await turn.close()
+
     async def stop(self):
         self.invalidate()
-        self.speech = None
         self.paused = True
         self.desktop.takeover(True)
+        await self.discard_speech()
         await self.send("paused", True)
 
     async def resume(self):
@@ -74,6 +80,7 @@ class Session:
         if not self.asr or self.paused:
             raise ValueError("speech unavailable")
         self.invalidate()
+        await self.discard_speech()
         self.speech = self.asr.start()
         self.transcript = ""
         self.voice_trace = Trace()
@@ -85,21 +92,43 @@ class Session:
         turn = self.speech
         if "pcm" not in self.voice_trace.ms:
             self.voice_trace.mark("pcm")
+        if final:
+            self.voice_trace.mark("end_pcm")
+        if isinstance(turn, RemoteTurn):
+            await turn.push_async(data, rate, final, self.on_text, self.on_speech_error)
+            return
         text = await asyncio.to_thread(turn.push, data, rate, final)
+        await self.on_text(turn, text, final)
+
+    async def on_speech_error(self, turn):
+        if self.speech is turn:
+            await self.stop()
+            await self.send("error", "remote_asr_failed")
+
+    async def on_text(self, turn, text, final):
         if turn is not self.speech:
             return
-        if text and "partial" not in self.voice_trace.ms:
+        if not final and text and "partial" not in self.voice_trace.ms:
             self.voice_trace.mark("partial")
         if final:
             self.voice_trace.mark("final")
-            self.speech = None
         if text != self.transcript or final:
             if text != self.transcript:
                 self.invalidate()
+            rev = self.revision
             await self.send("transcript", {"text": text, "final": final})
+            if (
+                rev != self.revision
+                or turn is not self.speech
+                or self.closed
+                or self.paused
+            ):
+                return
             if stop_requested(text):
                 await self.stop()
                 return
+            if final:
+                self.speech = None
             # A partial can warm a request, never commit an input. Reuse only an exact match.
             if text != self.transcript:
                 self.transcript = text
@@ -117,8 +146,8 @@ class Session:
     def submit(self, text, speculative=False):
         if self.paused or len(text) > 1500:
             raise ValueError("paused or overlong")
-        if not speculative:
-            self.speech = None
+        if not speculative and self.speech is not None:
+            raise ValueError("end speech before submitting text")
         self.invalidate()
         self.ready = asyncio.Event()
         if not speculative:
@@ -215,6 +244,7 @@ class Session:
         if self.pump:
             self.pump.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await self.discard_speech()
         await self.model.close()
         try:
             await self.desktop_call(self.desktop.driver.close)

@@ -51,3 +51,15 @@ node --test tools/realtime/pcm.test.mjs
 ```
 
 无 VIP5 源码或 torch 时跳过流式状态测试。该测试使用小型合成网络验证实际状态类，未加载训练权重。HTTP 测试使用模拟响应，窗口测试使用替身驱动。
+
+## F63 远程 V5 语音服务
+
+本实验支持 [v5-live-A-2000 的独立 WebSocket 接口](V5-ASR.md)。先建立 SSH 转发，再从仓库根目录启动。用 `--asr-port` 代替 `--vip5`。默认语言是普通话，`--asr-language` 可选 zh、yue、en、ja 或 ko。
+
+```sh
+export PYTHONPATH="$PWD/backend:$PWD"
+python -m tools.realtime --asr-port 18766
+python -m tools.realtime --asr-port 18766 --bench 5 --wav "$COMMAND_WAV"
+```
+
+不带 `--deepseek` 时，语音来自远端真实模型，点击仍是本地固定练习靶。命中率无法说明识别正确率。添加 `--deepseek` 时中间结果也会触发预推理，定稿前禁止执行。语音定稿耗时从首块 PCM 开始统计，结束后等待时间从 Harness 处理结束标记开始统计，均含网络等待。
