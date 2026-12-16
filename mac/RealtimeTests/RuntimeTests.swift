@@ -418,12 +418,13 @@ struct RTDecision: Sendable {
     }
 
     static func desktopHandoffs() async throws {
-        func marked(_ x:Int, last:Bool = false) -> RTCommand {
-            RTCommand(op:"click", x:x, y:10, callID:"id_\(x)",
+        func marked(_ x:Int, y:Int = 10, last:Bool = false) -> RTCommand {
+            RTCommand(op:"click", x:x, y:y, callID:"id_\(x)_\(y)",
                       dispatch:last ? "independent_last" : "independent")
         }
         for mode in ["release","switch","overlap","keyboard","parent_error","late_item","revision",
-                     "ambiguous","all_targets","terminal","claim","alias","second","correct","failed_l1"] {
+                     "ambiguous","all_targets","terminal","claim","alias","sequence","correct","failed_l1",
+                     "dependent","overlap_child","overlap_parent","lost_scope","failed_child"] {
             let s = RTSurface(), m = RTModel()
             m.high = true
             s.desktop = true
@@ -434,7 +435,8 @@ struct RTDecision: Sendable {
             }
             let runtime = RTRuntime(surface:s,model:m,goal: mode == "alias" ? "" : "test",emit:{ row in
                 events.append(row)
-                if mode == "claim" && row["kind"] as? String == "authorized" && row["request_id"] as? Int == 2 {
+                if row["kind"] as? String == "authorized" && row["request_id"] as? Int == 2,
+                   mode == "claim" || (mode == "lost_scope" && s.posts.count == 2) {
                     s.window = 222
                 }
             },confirm:{ _,_ in true })
@@ -457,7 +459,16 @@ struct RTDecision: Sendable {
             let x = mode == "overlap" ? 50 : mode == "all_targets" ? 6 : 90
             let child = mode == "keyboard" ? RTCommand(op:"pressKey",text:"Tab") : marked(x)
             m.emit([child],request:2)
-            if mode == "second" { m.emit([marked(4)],request:2) }
+            let burst = ["sequence","failed_child"].contains(mode)
+            let blocked = ["dependent","overlap_child","overlap_parent"].contains(mode)
+            if burst || mode == "lost_scope" {
+                m.emit([marked(4)],request:2)
+                m.emit([marked(90,y:80,last:true)],request:2)
+            } else if blocked {
+                let middle = mode == "dependent" ? RTCommand(op:"pressKey",text:"Tab") :
+                    marked(mode == "overlap_child" ? 88 : 46)
+                m.emit([middle,marked(4)],request:2)
+            }
             m.finish(request:2)
             await until { saw("decision",2) }
             precondition(s.posts.count == count)
@@ -483,9 +494,28 @@ struct RTDecision: Sendable {
                 await until { saw("stale",2) }
                 precondition(s.posts.count == 1 && !saw("post",2))
             } else {
-                await until { s.posts.count == count+1 }
+                await until { s.posts.count == count + (burst ? 3 : 1) }
                 precondition(saw("early_grant",2) && !saw("decision",1) && m.prefixes.isEmpty)
                 precondition(s.posts.last == 2 && s.postedWindows.last! == 101)
+                if burst {
+                    let early = events.filter { $0["kind"] as? String == "post" && $0["early"] as? Bool == true }
+                    precondition(early.compactMap { $0["ordinal"] as? Int } == [0,1,2])
+                    precondition(m.receipts == [1])
+                    if mode == "failed_child" {
+                        s.callbacks[2](false,0)
+                        await until { s.cancelled }
+                        precondition(m.prefixes.isEmpty && s.posts.count == 4)
+                        continue
+                    }
+                    for i in [3,1,2] { s.callbacks[i](true,CACurrentMediaTime()) }
+                    await until { m.receipts == [1,4,2,3] }
+                    precondition(m.prefixes.isEmpty)
+                    m.finish(request:1)
+                    await until { m.prefixes == [1,3] }
+                    runtime.stop("manual")
+                    continue
+                }
+                if mode == "lost_scope" { await until { saw("stale",2) } }
                 s.callbacks[count](true,CACurrentMediaTime())
                 await until { m.receipts.count == count+1 }
                 if mode == "correct" {
@@ -513,12 +543,15 @@ struct RTDecision: Sendable {
                     precondition(s.posts.count == count+1)
                     m.finish(request:1)
                     await until { saw("reconciled",1) }
-                    if mode == "second" {
-                        await until { s.posts.count == count+2 }
+                    if blocked {
+                        await until { s.posts.count >= count+2 }
+                        precondition(events.filter { $0["early"] as? Bool == true }.count == 1)
                         s.callbacks[count+1](true,CACurrentMediaTime())
+                        await until { s.posts.count == count+3 }
+                        s.callbacks[count+2](true,CACurrentMediaTime())
                     }
                     await until { m.prefixes.count == 2 }
-                    precondition(m.prefixes == [count, mode == "second" ? 2 : 1])
+                    precondition(m.prefixes == [count, blocked ? 3 : 1])
                 }
             }
             runtime.stop("manual")

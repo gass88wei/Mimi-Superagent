@@ -211,6 +211,7 @@ import QuartzCore
             // ASR partial -> equivalent final keeps the authority generation.
             owner?.revision = revision
             successor?.revision = revision
+            if owner?.earlyFrom == closing?.id { closing?.revision = revision }
         } else {
             surface.invalidatePending()
             invalidate(keepTail: true)
@@ -425,8 +426,10 @@ import QuartzCore
                     kick()
                     return
                 }
-            } else if turn.earlyFrom != parent.id || turn.cursor > 0 || turn.stale {
-                // The exception covers the first certified click only.
+            } else if turn.earlyFrom != parent.id || independentWindow(parent: parent, child: turn) == nil {
+                // Stay in tool order. A dependent action, an empty queue or
+                // a changed scope waits for reconciliation, even if later
+                // items might be independent.
                 return
             }
         }
@@ -464,7 +467,7 @@ import QuartzCore
         {
             // No in-flight input, no more actions allowed on the predecessor.
             // Keep its SSE and commit responsibilities alive without blocking
-            // the independent child's first click.
+            // the child's independently verified clicks.
             closing = turn
             child.earlyFrom = turn.id
             owner = child
@@ -595,16 +598,20 @@ import QuartzCore
 
     private func independentWindow(parent: Turn, child: Turn) -> UInt32? {
         guard surface.canPipelineClicks, !model.onDemand, !model.gridOnly,
-            outstanding.isEmpty, final, !parent.stale, parent.terminal == nil,
+            final, !parent.stale, parent.terminal == nil, !child.stale,
             parent.revision == revision, child.revision == revision,
+            outstanding.values.allSatisfy({ $0.request == child.id }),
+            child.cursor < child.queue.count, child.windows.count == child.cursor,
             parent.cursor == parent.queue.count, parent.windows.count == parent.cursor,
             let previous = parent.last, let down = previous.down, down > 0,
             previous.command.dispatch == "independent_last", previous.changed(child.source),
-            let frame, !frame.changed(from: child.source), child.cursor == 0,
-            let click = child.queue.first, click.independentClick,
-            let window = surface.clickScope(click, source: child.source),
-            parent.windows.allSatisfy({ $0 == window }),
+            let frame, !frame.changed(from: child.source)
+        else { return nil }
+        let click = child.queue[child.cursor]
+        guard click.independentClick, let window = surface.clickScope(click, source: child.source),
+            parent.windows.allSatisfy({ $0 == window }), child.windows.allSatisfy({ $0 == window }),
             parent.queue.allSatisfy({ $0.independentClick && separate($0, click) }),
+            child.queue.prefix(child.cursor).allSatisfy({ $0.independentClick && separate($0, click) }),
             parent.focus(), child.focus()
         else { return nil }
         return window
@@ -697,7 +704,7 @@ import QuartzCore
                 || surface.clickScope(command, source: turn.source) != window)
         {
             log("stale", turn)
-            if closing != nil || (turn.promoted && turn.cursor == 0) {
+            if turn.promoted && turn.cursor == 0 {
                 invalidatePrediction()
             } else {
                 turn.stale = true

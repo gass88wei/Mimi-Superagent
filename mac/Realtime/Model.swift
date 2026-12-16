@@ -503,8 +503,8 @@ private final class RTResponse: NSObject, URLSessionDataDelegate, @unchecked Sen
             // completed before resuming the owner's success continuation.
             if stream.items != nil { _ = try stream.feed(Data()) }
             if stream.commands.last?.dispatch == "independent_last" {
-                // A sealed turn may already have granted one independent
-                // action. Keep checking subsequent packets until clean EOF.
+                // A sealed turn may already have granted independent
+                // actions. Keep checking subsequent packets until clean EOF.
                 times["parsed"] = CACurrentMediaTime()
                 sealedResult = (op,x,y)
                 return

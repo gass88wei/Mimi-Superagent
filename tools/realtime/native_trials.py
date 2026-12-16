@@ -296,6 +296,7 @@ def concurrency_evidence(rows):
             shown = frames.get(start.get("seq"))
             if sum(starts[n]["at"] > prior["at"] for n in ids if n <= child) > 1:
                 violations.append("duplicate_successor")
+            prefix = []
             for (rid, _), row in posts.items():
                 if rid != child:
                     continue
@@ -305,8 +306,13 @@ def concurrency_evidence(rows):
                     safe = (
                         grant.get("predecessor") == parent and grant["at"] <= row["at"]
                         and ack.get("ok") and shown is not None and "down" in ack and ack["down"] < shown
-                        and prior.get("sealed") and row.get("ordinal") == 0 and row.get("op") == "click"
+                        and prior.get("sealed") and row.get("ordinal") == len(prefix) and row.get("op") == "click"
                         and row.get("independent") and row.get("scope_verified")
+                        and all(p.get("early") and p.get("independent") and p.get("scope_verified")
+                                and not p.get("sealed") and p["at"] <= row["at"]
+                                and any(axis in row and axis in p and abs(row[axis]-p[axis]) > 32
+                                        for axis in ("x", "y"))
+                                for p in prefix)
                         and all(p.get("op") == "click" and p.get("independent") and p.get("scope_verified")
                                 and receipts.get(k, {}).get("ok") and receipts[k]["at"] <= grant["at"]
                                 and any(axis in row and axis in p and abs(row[axis]-p[axis]) > 32
@@ -321,7 +327,9 @@ def concurrency_evidence(rows):
                         down = receipts[rid, row["action_id"]].get("down")
                         if down is not None and row["at"] <= down < completion_start[parent]:
                             early_confirmed += 1
+                    prefix.append(row)
                     continue
+                prefix.append(row)
                 if not (ack.get("ok") and parent in reconciled and child in promoted
                         and parent in parsed and shown is not None and "down" in ack
                         and ack["down"] < shown and max(ack["at"], parsed[parent]) <= reconciled[parent]

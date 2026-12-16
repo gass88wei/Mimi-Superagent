@@ -113,6 +113,14 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         evidence = concurrency_evidence(list(map(clean, rows)))
         self.assertEqual(evidence["violations"], [])
         self.assertEqual(evidence["independent_inputs_before_parent_completion"], 1)
+        second = dict(rows[5], action_id=3, ordinal=1, x=120, at=4.2)
+        receipt = dict(rows[6], action_id=3, down=4.4, at=4.45)
+        def pair(other):
+            return concurrency_evidence(list(map(clean, rows[:6] + [other, receipt] + rows[6:])))
+        self.assertEqual(pair(second)["independent_inputs_before_parent_completion"], 2)
+        self.assertEqual(pair(second)["violations"], [])
+        for change in (dict(x=90), dict(x=9), dict(ordinal=2), dict(independent=False), dict(scope_verified=False)):
+            self.assertIn("unsafe_early_input", pair(dict(second, **change))["violations"])
         post_parse = rows.copy()
         post_parse[7] = dict(rows[7],completed_at=4.2)
         self.assertEqual(concurrency_evidence(post_parse)["independent_inputs_before_parent_completion"], 0)
