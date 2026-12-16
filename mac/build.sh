@@ -24,7 +24,34 @@ MAC_DIR=$(cd "$(dirname "$0")" && pwd)
 APP="$DEST/Mimi.app"
 if [ -e "$APP" ]; then echo 'Destination already exists' >&2; exit 1; fi
 mkdir -p "$APP/Contents/MacOS"
-xcrun --sdk macosx swiftc -target arm64-apple-macos12.0 -O -framework Cocoa -framework WebKit -framework Quartz -framework MapKit -framework CoreLocation "$MAC_DIR/Mimi.swift" -o "$APP/Contents/MacOS/Mimi"
+SWIFT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/mimi-swift.XXXXXXXX")
+trap 'rm "$SWIFT_TMP/main.swift" && rmdir "$SWIFT_TMP"' EXIT
+cp "$MAC_DIR/Mimi.swift" "$SWIFT_TMP/main.swift"
+set --
+if [ -n "${MIMI_WEBP_DIR:-}" ]; then
+  frameworks="$APP/Contents/Frameworks"
+  prefix='@executable_path/../Frameworks'
+  mkdir -p "$frameworks"
+  for lib in libsharpyuv.0.dylib libwebp.7.dylib; do
+    target="$frameworks/$lib"
+    cp "$MIMI_WEBP_DIR/$lib" "$target"
+    chmod u+w "$target"
+    install_name_tool -id "$prefix/$lib" "$target"
+    if [ "$lib" = libwebp.7.dylib ]; then
+      dep=$(otool -L "$target" | sed -n 's/^[[:space:]]*\(.*libsharpyuv\.0\.dylib\) (compatibility.*/\1/p')
+      if [ -n "$dep" ]; then
+        install_name_tool -change "$dep" "$prefix/libsharpyuv.0.dylib" "$target"
+      fi
+    fi
+    if [ "$SIGN_IDENTITY" = "-" ]; then
+      codesign --force --sign - --timestamp=none "$target"
+    else
+      codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp "$target"
+    fi
+  done
+  set -- -D MIMI_WEBP "$frameworks/libwebp.7.dylib"
+fi
+xcrun --sdk macosx swiftc "$@" -D MIMI_REALTIME -target arm64-apple-macos12.0 -O -framework Cocoa -framework WebKit -framework Quartz -framework MapKit -framework CoreLocation "$SWIFT_TMP/main.swift" "$MAC_DIR"/Realtime/*.swift -o "$APP/Contents/MacOS/Mimi"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -56,7 +83,10 @@ PLIST
 if [ -n "$TEST_HOME" ]; then
   /usr/libexec/PlistBuddy -c "Add :MimiHome string $TEST_HOME" "$APP/Contents/Info.plist"
 fi
-mkdir -p "$APP/Contents/Resources"
+ROOT_DIR=$(dirname "$MAC_DIR")
+RT_RES="$APP/Contents/Resources/Realtime"
+mkdir -p "$RT_RES"
+cp "$ROOT_DIR/frontend/web/shared/optical/sweep05-v45.js" "$ROOT_DIR/tools/realtime/visual_overlay.js" "$RT_RES/"
 cp "$MAC_DIR/tools.py" "$APP/Contents/Resources/tools.py"
 cp "$MAC_DIR/tool-help.html" "$APP/Contents/Resources/tool-help.html"
 if [ -f "$MAC_DIR/AppIcon.icns" ]; then cp "$MAC_DIR/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"; fi

@@ -1,0 +1,487 @@
+import Foundation
+import QuartzCore
+
+@available(macOS 14.0, *)
+private final class RTFrameSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var frame: RTFrame?
+    private var closed = false
+
+    // Only the empty-to-full transition queues a main-thread drain.
+    func offer(_ next: RTFrame) -> Bool {
+        lock.withLock {
+            guard !closed, frame.map({ next.seq > $0.seq }) ?? true else { return false }
+            let schedule = frame == nil
+            frame = next
+            return schedule
+        }
+    }
+
+    func take() -> RTFrame? {
+        lock.withLock {
+            defer { frame = nil }
+            return frame
+        }
+    }
+
+    func close() {
+        lock.withLock {
+            closed = true
+            frame = nil
+        }
+    }
+}
+
+@available(macOS 14.0, *)
+@MainActor final class RTRuntime {
+    private let slot = RTFrameSlot()
+    private let surface: RTSurface
+    private let model: RTModel
+    private var goal: String
+    private var version = 0
+    private var final = true
+    private var spoken = false
+    private var warmed = false
+    private var requestID = 0
+    private var lastClick = [Int]()
+    private var reports = [Int: (seq: Int, revision: Int)]()
+    private var drainTimer: Task<Void, Never>?
+    private var didDrain = false
+    private let drained: () -> Void
+    private let waitForFeedback: Bool
+    private var requestVersion = 0
+    private var waiting: CheckedContinuation<Void, Never>?
+    private struct Point: Hashable { let x, y: Int }
+    private struct Action {
+        let id: Int
+        let frame: RTFrame
+        let version: Int
+        var down: Double?
+        var change: (seq: Int, shown: Double)?
+    }
+    private var actions = [Point: Action]()
+    private var barrier: Point?
+    private var feedbackTimer: Task<Void, Never>?
+    private var spokenPosted = false
+    private let limit: Int
+    private let seconds: Double
+    private let emit: ([String: Any]) -> Void
+    private let confirm: (Int, Int) async -> Bool
+
+    private var deadline: Double?
+    private var timer: Task<Void, Never>?
+    private var decision: Task<Void, Never>?
+    private var latest: RTFrame?
+    private var baseline: RTFrame? {
+        didSet { differs = nil }
+    }
+    private var differs: Bool?
+    private var observedCount = 0
+    private var unknownCount = 0
+
+    private func needsDecision(_ frame: RTFrame) -> Bool {
+        guard let baseline else { return true }
+        if frame.seq == baseline.seq { return false }
+        if let differs { return differs }
+        let changed = frame.changed(from: baseline)
+        differs = changed
+        return changed
+    }
+    private var posted = 0
+    private var pending = 0
+    private var stopped = false
+
+    init(surface: RTSurface, model: RTModel, goal: String, limit: Int, seconds: Double,
+         emit: @escaping ([String: Any]) -> Void,
+         confirm: @escaping (Int, Int) async -> Bool,
+         waitForFeedback: Bool = true, drained: @escaping () -> Void = {}) {
+        self.waitForFeedback = waitForFeedback
+        self.drained = drained
+        self.surface = surface
+        self.model = model
+        self.goal = goal
+        version = goal.isEmpty ? 0 : 1
+        self.limit = limit
+        self.seconds = seconds
+        self.emit = emit
+        self.confirm = confirm
+    }
+
+    private func finishDrain() {
+        guard stopped, !didDrain else { return }
+        didDrain = true
+        drainTimer?.cancel()
+        drainTimer = nil
+        model.cancel()
+        drained()
+    }
+
+    private func networkEvents(_ id: Int) {
+        model.setNetworkSink { [weak self] seq, stats in
+            let at = CACurrentMediaTime()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.didDrain else { return }
+                let key = stats["request_id"].flatMap { Int(exactly: $0) } ?? id
+                guard let report = self.reports[key], report.seq == seq else { return }
+                self.reports.removeValue(forKey: key)
+                var event: [String: Any] = stats.filter { $0.value.isFinite }
+                event["kind"] = "network"
+                event["seq"] = seq
+                event["at"] = at
+                self.record(event, report.revision, id: key)
+                if self.reports.isEmpty { self.finishDrain() }
+            }
+        }
+    }
+
+    private func record(_ fields: [String: Any], _ revision: Int? = nil, id: Int? = nil) {
+        var event = fields
+        if let kind = fields["kind"] as? String, kind != "frame", kind != "stopped" {
+            event["request_id"] = id ?? requestID
+            if ["validated", "authorized", "post", "receipt", "feedback", "feedback_deferred",
+                "visual_feedback_observed", "visual_feedback_unknown"].contains(kind) {
+                event["action_id"] = id ?? requestID
+            }
+        }
+        event["intent_version"] = revision ?? version
+        if event["at"] == nil { event["at"] = CACurrentMediaTime() }
+        emit(event)
+    }
+
+    private static func clickKey(_ text: String) -> String? {
+        guard text.count <= 1500 else { return nil }
+        let table = Dictionary(uniqueKeysWithValues: zip("點擊藍紅綠黃圓", "点击蓝红绿黄圆"))
+        let key = String(text.map { table[$0] ?? $0 })
+        for color in "蓝红绿黄" {
+            let prefix = "点击" + String(color) + "色"
+            if key == prefix + "圆点" { return prefix + "圆" }
+            if key == prefix + "圆" || key == prefix + "方块" { return key }
+        }
+        return nil
+    }
+
+    private func wake() {
+        let continuation = waiting
+        waiting = nil
+        continuation?.resume()
+    }
+
+    private func invalidate() {
+        guard let decision, !decision.isCancelled else { return }
+        decision.cancel()
+        wake()
+        record(["kind": "cancellation"], requestVersion)
+    }
+
+    func updateIntent(_ text: String, final: Bool) {
+        guard !stopped else { return }
+        let lower = text.lowercased()
+        if ["停一下","停下","停止","别点","别发","別發","別點","等等","取消","stop","cancel"]
+            .contains(where: { lower.contains($0) }) {
+            stop("stop")
+            return
+        }
+        guard !spokenPosted else { return }
+        let next = text.count <= 1500 ? text.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        guard !spoken || next != goal || self.final != final else { return }
+        let key = Self.clickKey(next)
+        let compatible = !self.final && key != nil && key == Self.clickKey(goal)
+        version += 1
+        spoken = true
+        goal = next
+        self.final = final
+        if !compatible {
+            invalidate()
+            warmed = false
+            baseline = nil
+        } else if final {
+            wake()
+        }
+        schedule()
+    }
+
+    func start() async throws {
+        guard deadline == nil, !stopped else { throw CancellationError() }
+        guard limit > 0, seconds.isFinite, seconds > 0,
+              seconds * 1e9 < Double(UInt64.max) else {
+            stop("invalid_limits")
+            throw POSIXError(.EINVAL)
+        }
+        deadline = CACurrentMediaTime() + seconds
+        timer = Task { [weak self, seconds] in
+            do { try await Task.sleep(nanoseconds: UInt64((seconds * 1e9).rounded(.up))) }
+            catch { return }
+            self?.stop("deadline")
+        }
+        do {
+            try await surface.start(onFrame: { [weak self, slot] frame in
+                guard slot.offer(frame) else { return }
+                DispatchQueue.main.async { [weak self, slot] in
+                    if let newest = slot.take() { self?.observe(newest) }
+                }
+            }, onStop: { [weak self] reason in
+                DispatchQueue.main.async { [weak self] in self?.stop(reason) }
+            })
+            if stopped { surface.stop() }
+        } catch {
+            stop("capture_failed")
+            throw error
+        }
+    }
+
+    func stop(_ reason: String) {
+        guard !stopped else { return }
+        stopped = true
+        slot.close()
+        surface.cancel()
+        timer?.cancel()
+        feedbackTimer?.cancel()
+        decision?.cancel()
+        wake()
+        latest = nil
+        baseline = nil
+        surface.stop()
+        for action in actions.values {
+            unknownCount += 1
+            record(["kind": "visual_feedback_unknown", "level": "L3", "seq": action.frame.seq],
+                   action.version, id: action.id)
+        }
+        actions.removeAll()
+        record(["kind": "stopped", "reason": reason, "feedback_observed": observedCount,
+                "feedback_unknown": unknownCount, "at": CACurrentMediaTime()])
+        if reports.isEmpty { finishDrain() }
+        else {
+            // Keep the session and runtime alive for trailing usage, never the input surface.
+            drainTimer = Task { [self] in
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                catch { return }
+                finishDrain()
+            }
+        }
+    }
+
+    private func active() -> Bool {
+        guard !stopped, let deadline else { return false }
+        guard CACurrentMediaTime() < deadline else {
+            stop("deadline")
+            return false
+        }
+        return true
+    }
+
+    private func observe(_ frame: RTFrame) {
+        guard active(), latest.map({ frame.seq > $0.seq }) ?? true else { return }
+        let previous = latest
+        latest = frame
+        model.preencode(frame)
+        let changed = previous.map { frame.changed(from: $0) } ?? true
+        // An identical successor preserves any cached comparison to the post baseline.
+        if previous?.seq == baseline?.seq { differs = changed }
+        else if changed { differs = nil }
+        let relevant = barrier.map { point in
+            actions[point].map { !$0.frame.agrees(with: frame, x: point.x, y: point.y) } ?? false
+        } ?? changed
+        let state = previous == nil ? "initial" : !changed ? "unchanged" :
+            barrier == nil ? "changed" : relevant ? "target_changed" : "outside_target"
+        record(["kind": "frame", "visual_state": state, "relevant": relevant, "width": frame.width, "height": frame.height, "seq": frame.seq, "shown": frame.shown,
+              "received": frame.received, "at": CACurrentMediaTime()])
+        for point in Array(actions.keys) {
+            guard let action = actions[point], frame.seq > action.frame.seq,
+                  frame.shown > action.frame.shown,
+                  frame.width == action.frame.width, frame.height == action.frame.height,
+                  !action.frame.agrees(with: frame, x: point.x, y: point.y) else { continue }
+            // The receipt may arrive after a transient change has disappeared.
+            actions[point]?.change = (frame.seq, frame.shown)
+            feedback(point)
+        }
+        schedule()
+    }
+
+    private func feedback(_ point: Point) {
+        guard let action = actions[point], let down = action.down,
+              let change = action.change, change.shown > down else { return }
+        actions.removeValue(forKey: point)
+        observedCount += 1
+        record(["kind": "feedback", "seq": action.frame.seq, "frame_seq": change.seq,
+                "shown": change.shown, "target_changed": true, "level": "L3"], action.version, id: action.id)
+        if barrier == point { finishFeedback(point, observed: true, action: action) }
+    }
+
+    private func finishFeedback(_ point: Point, observed: Bool, action: Action) {
+        guard !stopped, barrier == point else { return }
+        barrier = nil
+        if !observed {
+            actions.removeValue(forKey: point)
+            unknownCount += 1
+        }
+        feedbackTimer?.cancel()
+        record(["kind": observed ? "visual_feedback_observed" : "visual_feedback_unknown",
+                "seq": action.frame.seq, "level": "L3"], action.version, id: action.id)
+        if pending == 0 && (spokenPosted || posted == limit) {
+            stop(spokenPosted ? "done" : "limit")
+        } else if !observed {
+            stop("feedback_unknown")
+        } else {
+            // A transient L3 change may have reverted before L1 arrived.
+            // Keep the post baseline so that identical pixels cannot retrigger.
+            schedule()
+        }
+    }
+
+    private func receivedDown(_ point: Point, _ down: Double) {
+        actions[point]?.down = down
+        feedback(point)
+        if barrier == point {
+            feedbackTimer?.cancel()
+            feedbackTimer = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                catch { return }
+                guard let self, let action = self.actions[point] else { return }
+                self.finishFeedback(point, observed: false, action: action)
+            }
+        }
+        if pending == 0 && barrier == nil {
+            if spokenPosted { stop("done") }
+            else if posted == limit { stop("limit") }
+        }
+    }
+
+    private func schedule() {
+        guard active(), barrier == nil, !goal.isEmpty, !spokenPosted, decision == nil, posted < limit,
+              final || (!warmed && Self.clickKey(goal) != nil), let frame = latest,
+              needsDecision(frame)
+        else { return }
+        let revision = version, prompt = goal, speculative = !final
+        requestVersion = revision
+        decision = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                decision = nil
+                schedule()
+            }
+            if let queued = slot.take() { observe(queued) }
+            guard active(), !Task.isCancelled, let source = latest, needsDecision(source) else { return }
+            baseline = source
+            warmed = speculative
+            requestID += 1
+            reports[requestID] = (source.seq, revision)
+            networkEvents(requestID)
+            record(["kind": "request_started", "seq": source.seq, "provisional": speculative], revision)
+            do {
+                let result = try await model.decide(goal: prompt, frame: source, requestID: requestID, lastClick: lastClick)
+                guard active() else { return }
+                try Task.checkCancellation()
+                if let token = result.timings["first_token"], token.isFinite {
+                    record(["kind": "first_token", "seq": source.seq, "at": token], revision)
+                }
+                var event: [String: Any] = result.timings.filter { $0.value.isFinite }
+                event["kind"] = "decision"
+                event["seq"] = source.seq
+                event["op"] = result.op
+                event["x"] = result.x
+                event["y"] = result.y
+                record(event, revision)
+                try Task.checkCancellation()
+                // Only compatible partials and their final can survive invalidation.
+                if speculative && !final {
+                    await withCheckedContinuation { self.waiting = $0 }
+                }
+                try Task.checkCancellation()
+                if let queued = slot.take() { observe(queued) }
+                try Task.checkCancellation()
+                guard active(), final, let current = latest else { return }
+                if speculative && (result.op != "click" ||
+                    !source.agrees(with: current, x: result.x, y: result.y)) {
+                    baseline = nil
+                    record(["kind": "stale", "seq": source.seq], revision)
+                    return
+                }
+                switch result.op {
+                case "stop": stop("stop")
+                case "done":
+                    if !needsDecision(current) { stop("done") }
+                case "click": await submit(result, source, version)
+                default: stop("invalid_decision")
+                }
+            } catch is CancellationError where !Task.isCancelled {
+                // Pre-upload supersession. The deferred scheduler owns the retry.
+                guard active() else { return }
+                baseline = nil
+                warmed = false
+                if let queued = slot.take() { observe(queued) }
+            } catch {
+                guard active() else { return }
+                if Task.isCancelled { record(["kind": "stale", "seq": source.seq], revision) }
+                else if speculative { baseline = nil }
+                else { stop("model_failed") }
+            }
+        }
+    }
+
+    private func submit(_ result: RTDecision, _ source: RTFrame, _ revision: Int) async {
+        let x = result.x, y = result.y, seq = source.seq
+        let point = Point(x: x, y: y)
+        guard (0..<source.width).contains(x), (0..<source.height).contains(y)
+        else { stop("invalid_point"); return }
+        func valid() -> Bool {
+            if let queued = slot.take() { observe(queued) }
+            guard active(), posted < limit, let frame = latest else { return false }
+            guard !Task.isCancelled, final, version == revision,
+                  source.agrees(with: frame, x: x, y: y) else {
+                record(["kind": "stale", "seq": seq], revision)
+                return false
+            }
+            // Match the target ROI used by RTFrame.agrees, including pointer jitter.
+            if actions.keys.contains(where: { abs($0.x - x) <= 16 && abs($0.y - y) <= 16 }) {
+                record(["kind": "stale", "seq": seq, "duplicate": true], revision)
+                return false
+            }
+            guard actions.count < 8 else { stop("unresolved_limit"); return false }
+            return true
+        }
+        guard valid() else { return }
+        let approved = await confirm(x, y)
+        guard valid() else { return }
+        guard approved else { stop("declined"); return }
+        record(["kind": "authorized", "seq": seq, "x": x, "y": y], revision)
+        guard valid() else { return }
+        let validated = CACurrentMediaTime()
+        record(["kind": "validated", "seq": seq, "x": x, "y": y, "at": validated], revision)
+        guard valid() else { return }
+        let at = CACurrentMediaTime()
+        let id = requestID
+        do {
+            try surface.post(x: x, y: y, source: source) { [weak self] ok, down in
+                let received = CACurrentMediaTime()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.stopped, let action = self.actions[point],
+                          action.id == id, action.down == nil else { return }
+                    self.pending -= 1
+                    self.record(["kind": "receipt", "seq": seq, "ok": ok,
+                                 "down": down, "level": "L1", "at": received], revision, id: id)
+                    guard ok else { self.stop("post_failed"); return }
+                    self.receivedDown(point, down)
+                }
+            }
+            posted += 1
+            pending += 1
+            spokenPosted = spoken
+            if waitForFeedback || spoken || posted == limit { barrier = point }
+            actions[point] = Action(id: id, frame: source, version: revision)
+            lastClick = [x, y]
+            baseline = latest
+            record(["kind": "post", "seq": seq, "x": x, "y": y, "at": at], revision)
+            if barrier != nil && !stopped {
+                // Bound missing L1 separately from the visual wait after delivery.
+                feedbackTimer = Task { [weak self] in
+                    do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                    catch { return }
+                    guard let self, let action = self.actions[point],
+                          action.id == id, action.down == nil else { return }
+                    self.stop("receipt_timeout")
+                }
+                record(["kind": "feedback_deferred", "seq": seq], revision)
+            }
+        } catch { stop("post_failed") }
+    }
+}

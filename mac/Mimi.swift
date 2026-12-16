@@ -2263,6 +2263,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDel
         let restart = NSMenuItem(title: "Restart Mimi… / 重新启动秘秘…", action: #selector(restartHost), keyEquivalent: ""); restart.target = self; appMenu.addItem(restart)
         let stop = NSMenuItem(title: "Stop Mimi… / 停止秘秘…", action: #selector(stopHost), keyEquivalent: ""); stop.target = self; appMenu.addItem(stop)
         let tools = NSMenuItem(title: "Tools… / 工具…", action: #selector(configureTools), keyEquivalent: ""); tools.target = self; appMenu.addItem(tools)
+        #if MIMI_REALTIME
+        if #available(macOS 14.0, *) {
+            RTProduct.install(in: appMenu)
+        }
+        #endif
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Quit Mimi", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
@@ -6821,6 +6826,19 @@ private final class MimiQuickLookHost: NSObject, WKScriptMessageHandler, QLPrevi
 }
 
 // MARK: - CLI Entrypoints
+
+#if MIMI_REALTIME
+if CommandLine.arguments.contains("--realtime-native") {
+    if #available(macOS 14.0, *) {
+        MainActor.assumeIsolated {
+            RTProduct.runCLI()
+        }
+    } else {
+        fputs("--realtime-native requires macOS 14 or later\n", stderr)
+        exit(1)
+    }
+}
+#endif
 
 if CommandLine.arguments.contains("--probe-mac-confidential") {
     let status = DeviceAttestationHook.capabilityStatus()

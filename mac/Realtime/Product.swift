@@ -1,0 +1,155 @@
+import AppKit
+import QuartzCore
+
+struct RTSessionExpiry {
+    let date: Date
+    private let issued: Date
+    private let deadline: Double
+
+    init(_ date: Date, now: Date = Date()) {
+        self.date = date
+        issued = now
+        deadline = CACurrentMediaTime() + date.timeIntervalSince(now)
+    }
+
+    func remaining(at now: Date = Date()) -> Double {
+        guard now >= issued else { return 0 }
+        return max(0, min(date.timeIntervalSince(now), deadline - CACurrentMediaTime()))
+    }
+}
+
+@available(macOS 14, *)
+@MainActor final class RTProduct: NSObject {
+    private let runtime: RTRuntime
+    private let expiry: RTSessionExpiry?
+
+    init(pid: Int32, windowID: UInt32, key: String, goal: String, limit: Int,
+         seconds: Double, optical: Bool, expiry: RTSessionExpiry? = nil,
+         environment: [String: String] = ProcessInfo.processInfo.environment,
+         emit: @escaping ([String: Any]) -> Void,
+         confirm: @escaping (Int, Int) async -> Bool,
+         drained: @escaping () -> Void = {}) {
+        self.expiry = expiry
+        let observer = optical ? RTOptical(pid: pid, windowID: windowID) : nil
+        runtime = RTRuntime(surface: RTSurface(pid: pid, windowID: windowID),
+                            model: RTModel(key: key, environment: environment), goal: goal, limit: limit,
+                            seconds: min(seconds, expiry?.remaining() ?? seconds), emit: { event in
+            observer?.ingest(event)
+            if event["kind"] as? String == "stopped" { observer?.stop() }
+            emit(event)
+        }, confirm: { x, y in
+            guard expiry.map({ $0.remaining() > 0 }) ?? true else { return false }
+            return await confirm(x, y)
+        }, drained: drained)
+    }
+
+    func start() async throws {
+        if let expiry {
+            guard expiry.remaining() > 0 else { stop("lease_expired"); throw CancellationError() }
+            DispatchQueue.main.asyncAfter(wallDeadline: .now() + expiry.remaining()) { [weak self] in
+                self?.stop("lease_expired")
+            }
+        }
+        try await runtime.start()
+    }
+    func stop(_ reason: String) { runtime.stop(reason) }
+    func intent(_ text: String, final: Bool) { runtime.updateIntent(text, final: final) }
+
+    static func install(in menu: NSMenu) {
+        menu.addItem(withTitle: "实时操作", action: #selector(showControls), keyEquivalent: "").target = self
+    }
+
+    @objc private static func showControls() { RTControls.present() }
+
+    private static let output = DispatchQueue(label: "mimi.realtime.stdout")
+    private static var active: RTProduct?
+
+    private static var exitStatus: Int32 = 1
+
+    private static func write(_ event: [String: Any]) {
+        let fields = event.merging(["at": CACurrentMediaTime()]) { original, _ in original }
+        if fields["kind"] as? String == "stopped" {
+            exitStatus = fields["reason"] as? String == "capture_failed" ? 1 : 0
+        }
+        output.async {
+            guard var data = try? JSONSerialization.data(withJSONObject: fields) else { exit(1) }
+            data.append(10)
+            FileHandle.standardOutput.write(data)
+        }
+    }
+
+    private static func matches(_ pid: Int32, _ id: UInt32) -> Bool {
+        guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
+                as? [[String: Any]] else { return false }
+        return windows.contains { window in
+            guard window[kCGWindowNumber as String] as? UInt32 == id,
+                  window[kCGWindowOwnerPID as String] as? Int32 == pid,
+                  window[kCGWindowName as String] as? String == "Mimi Visual Reaction",
+                  let bounds = window[kCGWindowBounds as String] as? [String: Any]
+            else { return false }
+            return bounds["Width"] as? Double == 640 && bounds["Height"] as? Double == 640
+        }
+    }
+
+    static func runCLI() -> Never {
+        let app = NSApplication.shared
+        guard app.setActivationPolicy(.prohibited) else { exit(1) }
+        var args = CommandLine.arguments.dropFirst()
+        var flags: Set<String> = []
+        var values: [String: String] = [:]
+        while let name = args.popFirst() {
+            switch name {
+            case "--realtime-native", "--key-stdin", "--key-lease", "--benchmark-grid":
+                guard flags.insert(name).inserted else { exit(2) }
+            case "--pid", "--window", "--seconds", "--limit":
+                guard values[name] == nil, let value = args.popFirst() else { exit(2) }
+                values[name] = value
+            default: exit(2)
+            }
+        }
+        guard flags.contains("--realtime-native"), flags.contains("--benchmark-grid"),
+              flags.contains("--key-stdin") != flags.contains("--key-lease"),
+              let pid = Int32(values["--pid"] ?? ""), pid > 0,
+              let id = UInt32(values["--window"] ?? ""), id > 0,
+              let seconds = Double(values["--seconds"] ?? ""), seconds > 0,
+              seconds * 1e9 < Double(UInt64.max),
+              let limit = Int(values["--limit"] ?? ""), limit > 0,
+              let target = NSRunningApplication(processIdentifier: pid),
+              target.executableURL?.lastPathComponent == "MimiTarget", matches(pid, id)
+        else { exit(2) }
+
+        let input: String?
+        var expiry: RTSessionExpiry?
+        if flags.contains("--key-lease") {
+            let lease = RTKeyLease.shared
+            guard let date = lease.expiresAt else { exit(2) }
+            input = try? lease.load()
+            guard lease.expiresAt == date else { exit(2) }
+            expiry = RTSessionExpiry(date)
+        } else {
+            input = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let key = input, !key.isEmpty, !key.contains(where: { $0.isWhitespace }),
+              !target.isTerminated, matches(pid, id) else { exit(2) }
+
+        let product = RTProduct(pid: pid, windowID: id, key: key,
+            goal: "Click the center of the single bright blue square on this 16 by 16 grid. Output a click in image pixel coordinates.",
+            limit: limit, seconds: seconds, optical: false, expiry: expiry, emit: write,
+            confirm: { _, _ in !target.isTerminated }, drained: {
+                // Queue exit behind every event, including metrics delivered after stopped.
+                let status = exitStatus
+                output.async { exit(status) }
+            })
+        active = product
+        Task {
+            while !target.isTerminated { try? await Task.sleep(for: .milliseconds(200)) }
+            product.stop("target_exited")
+        }
+        Task {
+            do { try await product.start() }
+            catch { product.stop("capture_failed") }
+        }
+        app.run()
+        exit(1)
+    }
+}
