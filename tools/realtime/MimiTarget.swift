@@ -41,6 +41,22 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
   // Pixel-only trials advance on the first click, including a miss.
   var shapes = [(image:NSImage, mask:Data, witness:CGRect)]()
   var traceDirectory: URL?
+  var v4: URL?
+  var v4Count = 0
+  func loadTrial() throws {
+    guard let base = v4?.appendingPathComponent(String(turn)) else { return }
+    let mask = try Data(contentsOf:base.appendingPathExtension("bits"))
+    guard mask.count == 204804, let image = NSImage(contentsOf:base.appendingPathExtension("png")) else {
+      throw CocoaError(.fileReadCorruptFile)
+    }
+    let i = Int(mask.withUnsafeBytes { $0.loadUnaligned(as:UInt32.self) }.littleEndian)
+    guard i<1280*1280 else { throw CocoaError(.fileReadCorruptFile) }
+    image.size = bounds.size
+    image.cacheMode = .never
+    tile=CGRect(x:CGFloat(i%1280)/2,y:CGFloat(i/1280)/2,width:0.5,height:0.5)
+    shapes=[(image,mask,tile)]
+  }
+  var currentShape: Int { v4 == nil ? turn-1 : 0 }
   let writer = DispatchQueue(label:"mimi.trace.frames")
   func loadShapes(_ directory: URL, count:Int = 42) throws {
     for id in 1...count {
@@ -67,7 +83,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
   func stream(
     _ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType
   ) {
-    guard !finished, turn >= 0, shown == 0, type == .screen, let image = sample.imageBuffer,
+    guard !finished, turn >= 0, v4 == nil || !shapes.isEmpty, shown == 0, type == .screen, let image = sample.imageBuffer,
       let meta =
         (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
         as? [[SCStreamFrameInfo: Any]])?.first,
@@ -192,8 +208,8 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
           return
         }
         let config = SCStreamConfiguration()
-        config.width = 640
-        config.height = 640
+        config.width = v4 == nil ? 640 : 1280
+        config.height = config.width
         config.minimumFrameInterval = CMTime(value: 1, timescale: 120)
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.showsCursor = false
@@ -224,6 +240,12 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     if finished { return }
     turn += 1
     shown = 0
+    if v4 != nil {
+      guard turn <= v4Count else { finish("complete"); return }
+      do { try loadTrial() } catch { finish("bad_fixture"); return }
+      drawTile(turn)
+      return
+    }
     if !shapes.isEmpty {
       guard turn <= shapes.count else { finish("complete"); return }
       tile = shapes[turn-1].witness
@@ -261,9 +283,9 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
   override func draw(_ dirtyRect: NSRect) {
     NSColor(srgbRed: 0.10, green: 0.12, blue: 0.17, alpha: 1).setFill()
     bounds.fill()
-    if !shapes.isEmpty {
-      if !finished && turn > 0 {
-        shapes[turn-1].image.draw(in:bounds,from:.zero,operation:.copy,fraction:1,respectFlipped:true,hints:nil)
+    if v4 != nil || !shapes.isEmpty {
+      if !finished && turn > 0 && !shapes.isEmpty {
+        shapes[currentShape].image.draw(in:bounds,from:.zero,operation:.copy,fraction:1,respectFlipped:true,hints:nil)
       }
       return
     }
@@ -292,7 +314,13 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
         emit("unscored_input",["turn":turn])
         return
       }
-      let blue = shapes[turn-1].mask[(Int(p.y)*640+Int(p.x))*4] > 205
+      let blue: Bool
+      if v4 != nil {
+        let i = Int(p.y*2)*1280 + Int(p.x*2)
+        blue = (shapes[0].mask[4+i/8] & (128 >> (i%8))) != 0
+      } else {
+        blue = shapes[turn-1].mask[(Int(p.y)*640+Int(p.x))*4] > 205
+      }
       if blue { hits += 1 } else { misses += 1 }
       if traceDirectory != nil { traceEvent(event,kind:"input_source") }
       emit("down",["case":turn, "x":p.x, "y":p.y, "correct":blue,
@@ -362,14 +390,22 @@ window.title = "Mimi Visual Reaction"
 let board = Board(frame: NSRect(origin: .zero, size: rect.size))
 board.seed = UInt64(CommandLine.arguments[1])!
 let mode = CommandLine.arguments.dropFirst(2).first
-if mode == "--trace-shapes" {
+if mode == "--trace-shapes" || mode == "--v4" {
   guard CommandLine.arguments.count == 6,
         let n=Int(CommandLine.arguments[4]), n>0 else { exit(2) }
   let dest=URL(fileURLWithPath:CommandLine.arguments[5])
   try FileManager.default.createDirectory(at:dest,withIntermediateDirectories:false)
   board.traceDirectory=dest
   window.acceptsMouseMovedEvents=true
-  try board.loadShapes(URL(fileURLWithPath:CommandLine.arguments[3]),count:n)
+  let directory=URL(fileURLWithPath:CommandLine.arguments[3])
+  if mode == "--v4" {
+    board.v4=directory
+    board.v4Count=n
+    board.turn=(Int(CommandLine.arguments[1]) ?? 1)-1
+    guard board.turn>=0 && board.turn<n else { exit(2) }
+  } else {
+    try board.loadShapes(directory,count:n)
+  }
 }
 if mode == "--shapes" {
   guard CommandLine.arguments.count == 4 else { exit(2) }
@@ -386,7 +422,7 @@ let glass = NSPanel(
   contentRect: NSRect(x: rect.maxX + 48, y: rect.minY, width: 640, height: 640),
   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
 )
-if board.shapes.isEmpty && !board.freeform && CommandLine.arguments.count > 2 && screen.frame.maxX >= rect.maxX + 688 {
+if board.v4 == nil && board.shapes.isEmpty && !board.freeform && CommandLine.arguments.count > 2 && screen.frame.maxX >= rect.maxX + 688 {
   let repo = URL(fileURLWithPath: CommandLine.arguments[2])
   let source = try String(
     contentsOf: repo.appendingPathComponent("frontend/web/shared/optical/sweep05-v45.js"),
