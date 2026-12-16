@@ -175,7 +175,27 @@ def build(root, coords="auto"):
             case["mask"] = crop_mask(mask)
             case["scores"].sort(key=lambda s: s["method"])
             cases.append(case)
-    return dict(runs=RUNS, frames=frames, cases=cases, skipped=skipped)
+    # Load only after release. The viewer also works with the small synthetic self-test.
+    lock = root / "selection.json"
+    winner = json.loads(lock.read_text())["winner"] if lock.exists() else None
+    if winner and (root/"clicks.csv").exists():
+        table={(r["run"],int(r["case"])):r for _,r in rows(root/"clicks.csv","run case input shown")}
+        for run,selected in by_run.items():
+            for idx,case in selected.items():
+                r=table[run,idx]
+                case.update(path=[],session=r["session"],latency=round(float(r["latency_ms"]),1),
+                            actualHit=int(r["hit"]), start=[r["prior_x"],r["prior_y"]])
+            for segment in (root/run).glob("segment-*"):
+                for part in ("dev","sealed"):
+                    for line in (segment/(part+".jsonl")).read_text().splitlines():
+                        e=json.loads(line)
+                        if e["kind"]!="move" or e["case"] not in selected:
+                            continue
+                        r=table[run,e["case"]]
+                        if str(e["source"])==r["source"] and float(r["shown"])<=e["input"]<=float(r["input"]):
+                            selected[e["case"]]["path"].append([round(1000*(e["input"]-float(r["input"])),2),
+                                                               round(e["x"],4),round(e["y"],4)])
+    return dict(runs=RUNS, frames=frames, cases=cases, skipped=skipped,winner=winner)
 
 
 def write_report(root, output, coords="auto"):
@@ -345,6 +365,9 @@ footer{padding-bottom:20px}
 <header><div><div class="brand"><span class="logo"></span> V4 &nbsp; / &nbsp; BLACK BOX</div>
 <h1>视觉定位实验报告</h1></div>
 <nav><a href="#rank">方法排行</a><a href="#inspect">逐例查看</a><a href="#local">B 组区域</a></nav></header>
+<section id="intro"><h2 id="locked"></h2><p id="desc"></p>
+<p class="sub">默认显示 F 组独立盲测。命中指候选点进入目标，精确指两轴各偏离实测不到 0.001 pt。近邻允许各一格。区域比较限已定义生成轴的双峰图形，要求实测与预测都在前景且同侧。上方汇总随筛选变化，单个方法请看下表。</p>
+<details><summary>查看 12 个定位函数</summary><p>F01 包围框中心 · F02 前景质心 · F03 欧氏距离 · F04 曼哈顿距离 · F05 棋盘距离 · F06 双倍格宽 B2 · F07 B2 外移 · F08 B2 质心解并列（重建） · F09 局部面积 · F10 距离加权（上一图 F06 预测为代理起点） · F11 多尺度 · F12 平滑加权中心</p></details></section>
 <div class="filters" aria-label="全局筛选">
 <div id="run" class="segment" role="group" aria-label="显示条件"></div>
 <div id="group" class="segment" role="group" aria-label="实验组"></div>
@@ -359,7 +382,7 @@ footer{padding-bottom:20px}
 <p class="sub note">汇总按评分行等权计算。精确、近邻、区域和命中均采用原始标记，彼此可重叠。仅命中指命中目标但未精确定位。区域空值不参与该项分母。误差单位为 pt，P95 采用最近秩，排序使用未舍入值。</p>
 </section>
 <section id="inspect">
-<div class="heading"><h2>逐例查看</h2><div class="legend"><span><i class="dot"></i>真值</span><span><i class="ring"></i>预测</span><span>白色为目标前景</span></div></div>
+<div class="heading"><h2>逐例查看</h2><div class="legend"><span><i class="dot"></i>实测点</span><span><i class="ring"></i>预测</span><span>白色为目标前景</span></div></div>
 <div class="controls">
 <select id="outcome" aria-label="案例结果"><option value="all">所有结果</option><option value="exact">精确定位</option><option value="only">仅命中</option><option value="miss">未命中</option><option value="wrong">区域错误</option><option value="amb">B 组区域模糊</option></select>
 <input type="search" inputmode="numeric" id="search" placeholder="案例编号" aria-label="按完整案例编号筛选">
@@ -373,11 +396,12 @@ footer{padding-bottom:20px}
 <div class="grid">
 <div><div class="canvashead"><h3>局部放大</h3>
 <div id="magnify" class="segment" role="group" aria-label="局部视野"></div></div>
-<canvas id="zoom" role="img" aria-label="目标掩码上的真值与预测点局部对照"></canvas>
+<canvas id="zoom" role="img" aria-label="目标掩码上的实测点与预测点局部对照"></canvas>
 <p class="sub note" id="zoomnote"></p></div>
-<div><div class="canvashead"><h3>原始场景</h3><span id="dimensions" class="sub"></span></div>
+<div><div class="canvashead"><h3>场景与输入轨迹</h3><span id="dimensions" class="sub"></span></div>
 <canvas id="scene" role="img" aria-label="按屏幕尺寸还原目标与两个点的位置"></canvas>
 <p class="sub note" id="geometry"></p>
+<div class="row"><label><input type="checkbox" id="motion" checked>显示移动事件</label><input id="moment" type="range" min="-200" max="0" value="0"><span id="timing">0 ms</span></div><p id="trackinfo" class="sub"></p>
 <div id="stats"></div>
 <p class="sub" id="coordnote"></p></div></div>
 <div id="bdetail" hidden></div>
@@ -387,7 +411,7 @@ footer{padding-bottom:20px}
 <section id="local"><div class="heading"><div><h2>B 组 · 局部区域判定</h2>
 <p class="sub" id="bscope"></p></div><button id="showB">查看 B 组</button></div>
 <div id="btable"></div>
-<p class="sub note">区域正确率 = region 为 1 的行数 ÷ 有判定的行数。仅对提供方向轴的记录计算轴向偏差，取（预测 − 真值）在有向单位轴上的投影。正值沿轴方向，负值与轴相反。投影只描述位置，不补判模糊区域。</p>
+<p class="sub note">区域正确率 = region 为 1 的行数 ÷ 有判定的行数。仅对提供方向轴的记录计算轴向偏差，取（预测 − 实测点）在有向单位轴上的投影。正值沿轴方向，负值与轴相反。投影只描述位置，不补判模糊区域。</p>
 </section>
 <footer><p id="source"></p>
 <p>图像按原始掩码与显示条件重建，虚线框为 640 × 640 pt 画布。标记大小固定以便辨认，数值取自评分文件。数据和图像都在此文件内，可离线查看。</p></footer>
@@ -570,16 +594,17 @@ function selectCase(i){
   $("flags").innerHTML=badge(s)+`<span class="pill">误差 ${num(s.error,4)} pt</span>`;
   $("dimensions").textContent=`${cfg.w} × ${cfg.h} pt · 步长 ${cfg.step} pt`;
   $("geometry").textContent=`画布原点 (${cfg.ox}, ${cfg.oy}) · 局部目标中心 ${pair(c.cx,c.cy)} pt`;
-  const values=[["真值",pair(s.x,s.y)],["预测",pair(s.px,s.py)],
+  $("trackinfo").textContent=c.path ? "Skydive "+(c.actualHit?"命中":"误点")+" · 第 "+c.session+" 段 · "+c.latency+" ms · "+c.path.length+" 个移动采样，按下为 0 ms。黄点为采样，连线仅作辅助。" : "";
+  const values=[["实测点",pair(s.x,s.y)],["预测",pair(s.px,s.py)],
     ["Δx / Δy",signed(s.px-s.x)+" / "+signed(s.py-s.y)],["欧氏误差",num(s.error,4)]];
   $("stats").innerHTML=values.map(([k,v])=>`<div><small>${k} · pt</small><b>${v}</b></div>`).join("");
-  $("coordnote").textContent=`坐标采用${data.frames[c.run]==="screen"?"屏幕":"画布局部"}坐标系，向右、向下为正。差值为预测减真值。`;
+  $("coordnote").textContent=`坐标采用${data.frames[c.run]==="screen"?"屏幕":"画布局部"}坐标系，向右、向下为正。差值为预测减实测点。`;
   $("bdetail").hidden=c.group!=="B";
   if(c.group==="B"){
     const p=projection(current);
     const status=s.region===null?"模糊，未计入分母":s.region?"正确":"错误";
     $("bdetail").textContent=`B 组区域判定 · ${status}。`+(p?
-      `蓝色箭头为有向轴 ${pair(...c.axis)}。相对目标中心，真值投影 ${signed(p.truth)} pt，预测投影 ${signed(p.pred)} pt，轴向偏差 ${signed(p.diff)} pt。`:
+      `蓝色箭头为有向轴 ${pair(...c.axis)}。相对目标中心，实测点投影 ${signed(p.truth)} pt，预测投影 ${signed(p.pred)} pt，轴向偏差 ${signed(p.diff)} pt。`:
       "此例未提供有效方向轴。");
   }
   const yn=x=>x?"是":"否";
@@ -644,6 +669,19 @@ function draw(canvas,r,image,scene){
     line(x,y,u,v,blue,2);
     for(const turn of [-.5,.5]) line(u,v,u-9*Math.cos(angle+turn),v-9*Math.sin(angle+turn),blue,2);
   }
+  if(c.path && $("motion").checked) {
+    const moment=+$("moment").value;
+    const samples=c.path.filter(a=>a[0]<=moment);
+    let prev=null;
+    ctx.setLineDash([2,3]);
+    for(const [,px,py] of samples){
+      const next=[X(px),Y(py)];
+      if(prev)line(...prev,...next,"#fdc04e",1.2);
+      ctx.beginPath();ctx.arc(...next,2.2,0,2*Math.PI);ctx.fillStyle="#ffbb35";ctx.fill();
+      prev=next;
+    }
+    ctx.setLineDash([]);
+  }
   const [[ax,ay],[bx,by]]=localPoints(r);
   const x=X(ax),y=Y(ay),u=X(bx),v=Y(by);
   ctx.setLineDash([4,3]);
@@ -672,7 +710,7 @@ function draw(canvas,r,image,scene){
     const off=(a,b)=>a<0||b<0||a>W||b>H;
     $("zoomnote").textContent=[
       `当前视野宽 ${num(W/z,1)} pt`,
-      !m && "掩码无前景", off(x,y) && "真值在视野外",
+      !m && "掩码无前景", off(x,y) && "实测点在视野外",
       off(u,v) && "预测在视野外，可切换至「含双点」",
       "标记重叠时以评分为准"
     ].filter(Boolean).join(" · ");
@@ -741,11 +779,20 @@ $("reset").onclick=()=>{
 };
 segment("run",[["all","全部条件"],["native","原生"],["scaled","缩放"]],refresh);
 segment("group",[["all","全部组"],...[..."ABCDEF"].map(g=>[g,g])],refresh);
-segment("magnify",[["target","目标"],["fine","真值附近"],["both","含双点"],["board","画布"]],paint);
+segment("magnify",[["target","目标"],["fine","实测点附近"],["both","含双点"],["board","画布"]],paint);
 options("method",[["all","全部方法"],...methods.map(m=>[m,m])],"all");
 $("source").textContent=`来源 scores.csv · ${data.cases.length} 个条件案例 · ${count(all.length)} 条 F01–F12 评分 · 跳过 ${count(data.skipped)} 条其他方法记录。仅统计文件中实际存在的行。`;
+$("motion").onchange=paint;
+$("moment").oninput=()=>{$("timing").textContent=$("moment").value+" ms";paint()};
 window.addEventListener("resize",paint);
 $("reset").onclick();
+if(data.winner){
+  const lockedRows=all.filter(r=>r.c.group==="F" && r.s.method===data.winner);
+  const a=summarize(lockedRows);
+  $("locked").textContent="盲测锁定方法 "+data.winner+" · "+a.n+" 个未见目标";
+  $("desc").textContent="精确复现 "+a.exactY+"/"+a.n+"　·　近邻 "+a.nearY+"/"+a.n+"　·　区域 "+a.regionY+"/"+a.regionN+"　·　有效命中 "+a.hitY+"/"+a.n+"　·　平均残差 "+num(a.mean)+" pt";
+  state.group="F";state.focus=data.winner;mark("group");refresh();
+}else{$("intro").hidden=true}
 </script>
 </body></html>'''
 

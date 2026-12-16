@@ -1,0 +1,13 @@
+run,key,kind,unique,modal,hit,sessions
+native,E0,ring,6,3,10,1
+native,E1,cross,2,6,10,1
+native,E2,crescent,4,4,10,1
+native,E3,holes,6,5,10,1
+native,E4,spiral,7,3,2,1
+native,E5,tail,2,8,10,1
+scaled,E0,ring,6,3,10,1
+scaled,E1,cross,4,6,10,1
+scaled,E2,crescent,3,6,10,1
+scaled,E3,holes,7,2,10,1
+scaled,E4,spiral,8,3,2,1
+scaled,E5,tail,1,10,10,1
