@@ -194,6 +194,7 @@ import QuartzCore
             self.revision = revision
             ready = !goal.isEmpty
         }
+        let initial = frame == nil
         let changed = frame.map { sample.changed(from: $0) } ?? true
         // A transient conflict invalidates the prediction permanently, even
         // if a subsequent frame restores exactly the old pixels.
