@@ -13,6 +13,7 @@ from .benchmark import run_benchmark
 from .desktop import Desktop, MacWindow, Practice
 from .dispatch import DeepSeek, Demo
 from .fusion import VIP5Model, stop_requested
+from .remote_asr import LANGUAGES, MODEL, RemoteASR
 from .session import Session
 
 HERE = Path(__file__).resolve().parent
@@ -102,6 +103,7 @@ def application(make_session, mode, voice):
                         if stop_requested(text):
                             await session.stop()
                         elif text.strip():
+                            await session.discard_speech()
                             session.submit(text)
                     elif op == "mic" and not session.paused:
                         if audio_task and not audio_task.done():
@@ -148,7 +150,12 @@ def main():
         metavar=("PID", "WINDOW_ID"),
         help="Mac window, per-action confirmation",
     )
-    parser.add_argument(
+    speech = parser.add_mutually_exclusive_group()
+    speech.add_argument(
+        "--asr-port", type=int, help="loopback SSH forward to the V5 WebSocket service"
+    )
+    parser.add_argument("--asr-language", choices=LANGUAGES, default="zh")
+    speech.add_argument(
         "--vip5", nargs=3, type=Path, metavar=("CONFIG", "ASSETS", "TRUSTED_CHECKPOINT")
     )
     parser.add_argument("--device", default="cpu")
@@ -160,8 +167,8 @@ def main():
     args = parser.parse_args()
     if args.bench is not None and (not 1 <= args.bench <= 100 or args.window):
         parser.error("benchmark requires 1 to 100 practice trials without --window")
-    if args.wav and not (args.bench and args.vip5):
-        parser.error("--wav requires --bench and --vip5")
+    if args.wav and not (args.bench and (args.vip5 or args.asr_port)):
+        parser.error("--wav requires --bench with --vip5 or --asr-port")
     if args.window and (not args.deepseek or min(args.window) < 1):
         parser.error("native mode requires --deepseek and a positive PID and window ID")
     key = os.environ.get("DEEPSEEK_API_KEY")
@@ -174,7 +181,10 @@ def main():
         if args.deepseek
         else "本地模拟 · 固定点击练习靶"
     )
-    if asr:
+    if args.asr_port is not None:
+        asr = RemoteASR(args.asr_port, args.asr_language)
+        mode += f" · {MODEL} ({args.asr_language})"
+    elif asr:
         mode += f" · VIP5 step {asr.step}"
 
     if args.bench:

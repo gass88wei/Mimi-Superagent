@@ -20,6 +20,7 @@ class Trace:
             ("visible_feedback", "dispatch", "feedback"),
             ("first_partial", "pcm", "partial"),
             ("asr_final", "pcm", "final"),
+            ("end_to_final", "end_pcm", "final"),
         ]:
             if start in out and end in out:
                 out[name + "_ms"] = round(out[end] - out[start], 2)

@@ -9,6 +9,7 @@ const emit = (op, args = {}) => {
 };
 let nonce, paused=false, voice=false, rate=0, timer;
 let speechMs=0, silenceMs=0;
+let audioTiming='';
 const capture=createMicrophoneCapture({
   onPCM(samples, hz) {
     if (ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 256*1024) return interrupt();
@@ -73,6 +74,7 @@ document.querySelector('form').onsubmit=e=>{
   e.preventDefault();
   if(paused || capture.state!=='idle')return;
   hideAction();
+  audioTiming='';
   emit('goal',{text:el('goal').value});
 };
 el('approve').onclick=()=>{
@@ -86,7 +88,7 @@ ws.onmessage=e=>{
       voice=data.voice;
       el('vadOption').hidden=!voice;
       el('mode').textContent=data.name;
-      if(voice)el('hint').textContent='VIP5 实时转写 · 停顿自动结束或再次点击结束，最长 30 秒';
+      if(voice)el('hint').textContent='中间结果可能修订，定稿后执行 · 每次最长 30 秒';
       break;
     case 'frame':
       el('frame').src=data;
@@ -95,7 +97,10 @@ ws.onmessage=e=>{
       break;
     case 'pointer': overlay.ingestEvents(data); break;
     case 'status': el('status').textContent=data;break;
-    case 'transcript': el('goal').value=data.text;break;
+    case 'transcript':
+      el('goal').value=data.text;
+      el('status').textContent=data.final?'语音已定稿':'正在转写';
+      break;
     case 'listening': el('status').textContent='正在听取指令';break;
     case 'paused':
       paused=data;
@@ -114,11 +119,18 @@ ws.onmessage=e=>{
       el('status').textContent='等待确认';
       break;
     case 'score': el('score').textContent='命中 '+data.hits+' / '+data.attempts;break;
-    case 'timing':
-      el('timing').textContent=Object.entries(data).filter(([k])=>k.endsWith('_ms'))
+    case 'timing': {
+      const line=Object.entries(data).filter(([k])=>k.endsWith('_ms'))
         .map(([k,v])=>({ttft_ms:'首字',action_ready_ms:'动作就绪',execution_ms:'执行',
-          visible_feedback_ms:'画面反馈',first_partial_ms:'语音首字',asr_final_ms:'语音定稿'}[k]+' '+v+' ms')).join('　');
+          visible_feedback_ms:'画面反馈',first_partial_ms:'语音首字',asr_final_ms:'语音定稿',end_to_final_ms:'结束后等待'}[k]+' '+v+' ms')).join('　');
+      if ('asr_final_ms' in data) {
+        audioTiming=line;
+        el('timing').textContent=line;
+      } else {
+        el('timing').textContent=[audioTiming,line].filter(Boolean).join('　');
+      }
       break;
+    }
   }
 };
 ws.onclose=()=>{
