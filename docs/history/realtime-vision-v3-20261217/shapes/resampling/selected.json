@@ -1,0 +1,9 @@
+{
+  "box": "box",
+  "centroid": "centroid",
+  "A": "A-euclidean-bounds",
+  "C": "C-euclidean-bounds",
+  "B": "B-2304-0.75-0.75-area75-chessboard-bounds",
+  "B1152": "B-1152-0-0.25-nearest-euclidean-bounds",
+  "B1152zero": "B-1152-0-0-area50-euclidean-bounds"
+}

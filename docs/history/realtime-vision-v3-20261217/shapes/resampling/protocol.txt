@@ -1,0 +1,12 @@
+Freeze before fitting. Old observations already explored, so retrospective holdout only.
+Cases 1..21 train; 22..42 test. Exactly one per (shape, edge) each half.
+Output lattice fixed from prior grid trials: b=13/9, step=47/18 both axes in pt.
+Point pixel i has center i+0.5. Q nearest lattice, half up. Exact if max abs raw axis error <0.001 pt.
+Single-valued tie breaks: nearest foreground centroid, nearest box center, first or last in row-major order. Equal remaining distances use first row-major.
+Hypothesis A: optimize original mask, then Q. C: restrict original distances to output lattice.
+B: resize, rethreshold, then recompute distance on reduced mask, map to logical point, then Q.
+Widths 576 720 864 960 1024 1120 1152 1184 1200 1280 1440 1536 1728 1920 2304. Assume 3008x1692 and centered original 640pt window (1184,526), not measured at run time.
+Sampling phase {0,.25,.5,.75} independently in x and y relative to global origin, in sampling grid units.
+Kernels nearest, bilinear .5, area .25 .5 .75, incl threshold. Distances euclidean, cityblock, chessboard.
+Rank by training exact count descending, training mean Euclidean residual ascending then ID. Fit A, B, C, and B fixed width 1152. Add B restricted to 1152 & zero phase, plus projected centroid and box controls.
+Secondary: leave one entire shape family out; compare paired discordant cases on test. No test-based parameter tuning.
