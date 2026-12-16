@@ -3,7 +3,7 @@
 // "$d/test" && "$d/test" --bench
 // With lib set to the absolute staged libwebp.7.dylib path:
 // swiftc -O -module-cache-path "$d/cache" -swift-version 5 -target arm64-apple-macos12 -D MIMI_REALTIME -D MIMI_FRAME_TESTS -D MIMI_WEBP mac/Realtime/{Surface,Ingress,WebP}.swift mac/RealtimeTests/IngressTests.swift "$lib" -Xlinker -rpath -Xlinker "$(dirname "$lib")" -o "$d/webp"
-// (export DYLD_LIBRARY_PATH="$(dirname "$lib")" && "$d/webp" && "$d/webp" --bench)
+// (export DYLD_LIBRARY_PATH="$(dirname "$lib")" && "$d/webp" && "$d/webp" --bench && "$d/webp" --bench --square)
 #if MIMI_REALTIME && MIMI_FRAME_TESTS
 import Foundation
 import ImageIO
@@ -32,24 +32,74 @@ struct IngressTests {
         binding: binding, stride: w*4, pixels: data)
     }
     let a = gui(1,false), b = gui(2,true), c = gui(3,true)
-    if CommandLine.arguments.contains("--bench") {
+    func squareUI() -> RTFrame {
+      let side = 1280
+      var data = Data(count: side * side * 4)
+      data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+        let pixels = raw.bindMemory(to: UInt32.self)
+        func fill(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ color: UInt32) {
+          for row in y..<(y+h) {
+            for col in x..<(x+w) { pixels[row*side+col] = color }
+          }
+        }
+        fill(0, 0, side, side, 0xffd8dfe8)
+        fill(0, 0, side, 64, 0xff253140)
+        for tab in 0..<6 { fill(24+tab*208, 26, 128, 12, 0xffdae7fa) }
+        let colors: [UInt32] = [0xffd73251, 0xff138b61, 0xff2468ef, 0xffed9415]
+        // Eight columns, nineteen rows, with variable-length 5x7 bitmap labels.
+        for row in 0..<19 {
+          for col in 0..<8 {
+            let x = col*160, y = 64+row*64, index = row*8+col
+            fill(x, y, 159, 63, row.isMultiple(of: 2) ? 0xffffffff : 0xfff4f7fb)
+            for line in 0..<2 {
+              let ink: UInt32 = line == 0 ? 0xff253140 : 0xff768597
+              for glyph in 0..<(5+(index+line*3)%5) {
+                let left = x+10+glyph*13, top = y+12+line*23
+                let mask = (index*17+glyph*7+line)%16
+                fill(left, top, 2, 14, ink)
+                for bar in 0..<3 where mask & (1 << bar) != 0 {
+                  fill(left, top+bar*6, 10, 2, ink)
+                }
+                if mask & 8 != 0 { fill(left+8, top, 2, 14, ink) }
+              }
+            }
+            let size = 6+2*(row%4)
+            fill(x+140, y+24, size, size, colors[(row+col)%4])
+          }
+        }
+      }
+      return .fixture(seq: 4, shown: 4, width: side, height: side,
+        binding: id, stride: side*4, pixels: data)
+    }
+    let square = CommandLine.arguments.contains("--square")
+    if square || CommandLine.arguments.contains("--bench") {
+      let frame = square ? squareUI() : b
+      let edges = square ? [320,384,448,512,544,640,768,896,1024,1280] : [0,320,480,640,768,960,1024,1280]
+      let sampleCount = square ? 10 : 20
       print("format,edge,quality,n,width,height,bytes_p50,bytes_p95,base64_bytes_p50,base64_bytes_p95,encode_ms_p50,encode_ms_p95,base64_ms_p50,base64_ms_p95,total_ms_p50,total_ms_p95")
       for format in ["webp","png","jpeg","gif"] {
-        for edge in [0,320,480,640,768,960,1024,1280] {
-          for q in (["png","gif"].contains(format) ? [100] : [100,85,50,1]) {
+        var qualities = [100,85,50,1]
+        if square {
+          qualities = [50,65,75,85,95]
+          if format == "webp" { qualities.append(100) }
+        }
+        if format == "png" || format == "gif" { qualities = [100] }
+        for edge in edges {
+          for q in qualities {
             var samples = [[Double]]()
             var dimensions = ""
-            for trial in 0...20 {
+            for trial in 0...sampleCount {
               let ingress = RTIngress(environment: ["MIMI_RT_FORMAT":format,
                 "MIMI_RT_EDGE":String(edge),"MIMI_RT_QUALITY":String(q)])
               do {
-                let output = try await ingress.prepare(b)
+                let output = try await ingress.prepare(frame)
                 let i = output.images[0], t = output.timings
                 if trial == 0 {
                   let source = CGImageSourceCreateWithData(i.data as CFData,nil)!
                   let decoded = CGImageSourceCreateImageAtIndex(source,0,nil)!
                   precondition(decoded.width == i.width && decoded.height == i.height)
-                  precondition(i.width == (edge == 0 ? b.width : edge))
+                  precondition(i.width == (edge == 0 ? frame.width : edge))
+                  if square { precondition(i.height == edge) }
                   dimensions = "\(i.width),\(i.height)"
                   continue
                 }
