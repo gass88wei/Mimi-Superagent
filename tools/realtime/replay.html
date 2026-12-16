@@ -1,0 +1,26 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mimi · 光标轨迹回放</title>
+<style>*{box-sizing:border-box}body{margin:0;background:#080e1a;color:#aebfda;font:14px system-ui;display:grid;place-content:center;min-height:100svh}video{width:min(100vw,calc((100svh - 65px)*1.77778));display:block}footer{display:flex;align-items:center;justify-content:space-between;padding:8px 4%}button{font:inherit;background:#232f48;color:#edf3ff;border:0;border-radius:20px;padding:8px 16px;cursor:pointer}button+button{margin-left:8px}</style>
+<style>button[aria-pressed=true]{background:#365a94;color:white}footer{flex-wrap:wrap;gap:8px}@media(max-width:600px){button{font-size:12px;padding:7px 11px}}</style>
+<style>button[aria-pressed=true]{background:#365a94;color:white}footer{flex-wrap:wrap;gap:8px}@media(max-width:600px){button{font-size:12px;padding:7px 11px}}</style>
+<video autoplay loop muted playsinline aria-label="Mimi 光标轨迹回放"></video>
+<footer><span>Mimi V4.5　·　模拟轨迹回放</span><div><button data-mode="normal">原速</button><button data-mode="fast">2× 移速</button><button data-mode="rapid">5 次 / 秒</button><button data-mode="slow">慢放</button><button id="toggle">暂停</button></div></footer>
+<script>
+const v=document.querySelector('video'),b=document.querySelector('#toggle');
+const rapid="Mimi-Pointer-V45-5cps.mp4",fast="Mimi-Pointer-V45-2x.mp4",normal="Mimi-Pointer-V45.mp4";
+let mode;
+function show(which){
+ mode=which;
+ const url=mode==='rapid'?rapid:mode==='fast'?fast:normal;
+ if(v.getAttribute('src')!==url)v.src=url;
+ v.loop=mode==='fast'||mode==='rapid';
+ v.currentTime=mode==='slow'?4.5:0;
+ v.play().catch(()=>{b.textContent='播放'});
+ document.querySelectorAll('[data-mode]').forEach(t=>t.setAttribute('aria-pressed',t.dataset.mode===mode));
+}
+document.querySelectorAll('[data-mode]').forEach(t=>t.onclick=()=>show(t.dataset.mode));
+v.ontimeupdate=()=>{if(mode==='normal'&&v.currentTime>=4.5)v.currentTime=0};
+v.onended=()=>show(mode);
+v.onclick=b.onclick=()=>v.paused?v.play():v.pause();
+v.onpause=()=>b.textContent='播放';v.onplay=()=>b.textContent='暂停';
+show('rapid');
+</script></html>
