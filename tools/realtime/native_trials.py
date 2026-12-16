@@ -236,6 +236,7 @@ def metrics(board, runtime):
         if kind not in GROUPED:
             if kind == "request_started":
                 starts.setdefault(identity, row["at"])
+                groups[kind].setdefault(identity, row)
             elif kind == "stale":
                 stale.add(identity)
             elif kind == "cancellation":
@@ -493,8 +494,27 @@ def metrics(board, runtime):
     for row in board:
         if row["kind"] == "down" and row["turn"] and row["correct"]:
             samples["l2_visible_to_down"].append((row["down"] - row["shown"]) * 1000)
+    delivered = sorted(row["down"] for row in groups["receipt"].values()
+                       if row.get("ok") and start <= row.get("down", -1) < end)
+    for prev, current in itertools.pairwise(delivered):
+        span("action", "next_action", {"action": prev, "next_action": current})
+    # Repeated requests on the identical observation and intent are a measurable
+    # subset of repeated work. Missing provider usage must stay unknown.
+    seen, repeated = set(), []
+    for identity, row in sorted(starts.items(), key=lambda pair: pair[1]):
+        if identity not in scored:
+            continue
+        req = groups["request_started"].get(identity, {})
+        if "seq" not in req or "intent_version" not in req:
+            continue
+        observation = req["seq"], req["intent_version"]
+        if observation in seen:
+            repeated.append(groups["network"].get(identity, {}).get("reasoning_tokens"))
+        seen.add(observation)
     return dict(
         score,
+        repeated_frame_requests=len(repeated) if seen else None,
+        repeated_frame_reasoning_tokens=sum(repeated) if seen and None not in repeated else None,
         hits_per_second=score["hits"] / 60,
         l1_ok=len(posts) - missing - failed,
         l3_observed=len(observed),
@@ -646,7 +666,7 @@ def early_stop(board, runtime):
     return None
 
 
-async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=False, native_tools=False):
+async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=False, native_tools=False, on_demand=False):
     validate_key(key, key_lease)
     env = dict(os.environ)
     env.pop("DEEPSEEK_API_KEY", None)
@@ -721,6 +741,7 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
                 str(app),
                 "--realtime-native",
                 *(["--native-tools"] if native_tools else []),
+                *(["--on-demand"] if on_demand else []),
                 "--pid",
                 str(target_proc.pid),
                 "--window",
@@ -798,7 +819,7 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
         await asyncio.gather(*(shutdown(proc) for proc in processes))
 
 
-async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds: list[int], overrides=None, *, key_lease=False, native_tools=False):
+async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds: list[int], overrides=None, *, key_lease=False, native_tools=False, on_demand=False):
     validate_key(key, key_lease)
     if not seeds or any(not 0 <= seed < 2**64 for seed in seeds):
         raise ValueError("expected UInt64 seeds")
@@ -823,7 +844,7 @@ async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds:
         try:
             async with asyncio.timeout(120):
                 summary = await trial(key, app, target, folder, seed, overrides, key_lease=key_lease,
-                                      native_tools=native_tools)
+                                      native_tools=native_tools, on_demand=on_demand)
             summary.setdefault("status", "PASS")
         except RoundFailure as exc:
             summary = {"status": "FAIL", "error": str(exc)}
@@ -831,11 +852,26 @@ async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds:
             summary = {"status": "FAIL", "error": type(exc).__name__}
         if native_tools:
             summary["native_tools_requested"] = True
+            summary["arm"] = "A" if on_demand else "B"
+            summary["requested"] = {"model": "deepseek-flash", "effort": "high", "budget": 8192}
         summary["seed"] = seed
         (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         results.append(summary)
         if summary["status"] == "FAIL":
             break  # Never restart after possible user takeover.
+    return results
+
+
+async def compare(key, app, target, out, seeds, key_lease=False):
+    results = []
+    for index, seed in enumerate(seeds):
+        for arm in ("AB" if index % 2 == 0 else "BA"):
+            root = out / f"pair-{index + 1}" / arm
+            rows = await run_trials(key, app, target, root, [seed], overrides={},
+                                    key_lease=key_lease, native_tools=True, on_demand=arm == "A")
+            results.extend(rows)
+            if rows[-1]["status"] != "PASS":
+                return results
     return results
 
 
@@ -846,11 +882,16 @@ def main():
     parser.add_argument("--seeds", nargs="+", type=int, required=True)
     parser.add_argument("--key-lease", action="store_true")
     parser.add_argument("--native-tools", action="store_true", help="Request product tools on the same board")
+    parser.add_argument("--compare-high", action="store_true", help="Paired AB/BA High on identical seeds")
     args = parser.parse_args()
     key = None if args.key_lease else (
         getpass.getpass() if sys.stdin.isatty() else sys.stdin.readline().rstrip("\r\n")
     )
-    results = asyncio.run(run_trials(key, **vars(args)))
+    options = vars(args)
+    paired = options.pop("compare_high")
+    if paired:
+        options.pop("native_tools")
+    results = asyncio.run((compare if paired else run_trials)(key, **options))
     print(json.dumps(results))
     return int(any(r["status"] != "PASS" for r in results))
 

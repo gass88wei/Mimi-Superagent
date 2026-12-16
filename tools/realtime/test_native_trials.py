@@ -32,6 +32,27 @@ ROWS = [
 
 
 class Trials(unittest.IsolatedAsyncioTestCase):
+    async def test_high_pairs(self):
+        from .native_trials import compare
+        with patch(__package__ + ".native_trials.run_trials", new_callable=AsyncMock) as run:
+            run.return_value = [{"status": "PASS"}]
+            await compare(None, None, None, Path("fixture"), [4, 5], True)
+            self.assertEqual([(c.args[4], c.kwargs["on_demand"]) for c in run.call_args_list],
+                             [([4], True), ([4], False), ([5], False), ([5], True)])
+            self.assertTrue(all(c.kwargs["native_tools"] for c in run.call_args_list))
+            run.reset_mock()
+            run.return_value = [{"status": "FAIL"}]
+            await compare(None, None, None, Path("fixture"), [4, 5], True)
+            self.assertEqual(run.await_count, 1)
+
+    def test_repeat_cost(self):
+        rows = [{"kind":"request_started", "request_id":i, "seq":7, "intent_version":1, "at":3+i}
+                for i in [1, 2]]
+        self.assertIsNone(metrics(BOARD, rows)["repeated_frame_reasoning_tokens"])
+        rows.append({"kind":"network", "request_id":2, "at":6, "reasoning_tokens":13})
+        self.assertEqual(metrics(BOARD, rows)["repeated_frame_reasoning_tokens"], 13)
+        self.assertAlmostEqual(metrics(BOARD, ROWS)["segments_ms"]["action_to_next_action"]["median"], 1900)
+
     def test_lifecycle(self):
         extra = [
             {

@@ -31,6 +31,19 @@ struct RTDecision: Sendable {
 
 @available(macOS 14.0, *)
 @MainActor final class RTModel {
+    var high = false, onDemand = false
+    var items: AsyncThrowingStream<[RTCommand], Error>.Continuation?
+    func resetContext() {}
+    func commit(_ result: RTDecision, completed: Int) throws { prefixes.append(completed) }
+    func flow(goal: String, frame: RTFrame, requestID: Int,
+              sink: AsyncThrowingStream<[RTCommand], Error>.Continuation) async throws -> RTDecision {
+        items = sink
+        calls.append(frame.seq)
+        let (signal, end) = AsyncStream<Void>.makeStream()
+        sink.onTermination = { _ in end.finish() }
+        for await _ in signal {}
+        return RTDecision(op:"tools",x:0,y:0,timings:[:])
+    }
     var network: ((Int, [String: Double]) -> Void)?
     func setNetworkSink(_ sink: @escaping (Int, [String: Double]) -> Void) {
         network = sink
@@ -79,6 +92,9 @@ struct RTDecision: Sendable {
         frame = onFrame
         takeover = onStop
     }
+    var invalidations = 0
+    func invalidatePending() { invalidations += 1 }
+    func snapshot() async throws {}
     var native = [String]()
     func post(command: RTCommand, source: RTFrame, completion: @escaping (Bool, Double) -> Void) throws {
         native.append(command.op)
@@ -133,7 +149,42 @@ struct RTDecision: Sendable {
         precondition(validated.count == 1 && validated.first?["action_id"] as? Int == 2)
     }
 
+    static func streamedScheduling() async throws {
+        let s = RTSurface(), m = RTModel()
+        m.high = true
+        let runtime = RTRuntime(surface:s, model:m, goal:"", limit:5, seconds:8, emit:{ _ in },
+                                confirm:{ _,_ in true })
+        try await runtime.start()
+        s.frame(RTFrame(seq:1,scene:1))
+        runtime.updateIntent("点击目标", final:false)
+        await until { m.items != nil }
+        m.items?.yield([RTCommand(op:"click",x:30,y:40),RTCommand(op:"typeText",text:"x")])
+        for _ in 0..<10 { await Task.yield() }
+        precondition(s.posts.isEmpty)
+        runtime.updateIntent("点击目标", final:true)
+        await until { s.posts.count == 1 }
+        precondition(m.calls.count == 1 && m.prefixes.isEmpty)
+        s.callbacks[0](true, CACurrentMediaTime())
+        await until { s.posts.count == 2 }
+        precondition(s.native == ["click","typeText"])
+        m.items?.yield([RTCommand(op:"pressKey",text:"Tab")])
+        runtime.updateIntent("换目标", final:true)
+        s.callbacks[1](false, 0)
+        await until { m.calls.count == 2 }
+        precondition(s.posts.count == 2 && !s.cancelled && s.invalidations >= 2)
+        m.items?.yield([RTCommand(op:"move",x:70,y:70)])
+        await until { s.posts.count == 3 }
+        s.callbacks[2](true, CACurrentMediaTime())
+        s.frame(RTFrame(seq:2,scene:2))
+        m.items?.finish()
+        await until { m.prefixes == [1] && m.calls.last == 2 }
+        runtime.stop("manual")
+        precondition(s.cancelled)
+        print("High scheduling offline PASS")
+    }
+
     static func main() async throws {
+        try await streamedScheduling()
         try await supersededEncoding()
         let s = RTSurface(), m = RTModel()
         var events = [[String: Any]]()

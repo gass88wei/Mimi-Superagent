@@ -7,6 +7,7 @@ struct ModelTests {
         try run()
         #if MIMI_FRAME_TESTS
         try await transport()
+        try await high()
         #endif
     }
 
@@ -193,7 +194,7 @@ extension ModelTests {
         let frame = RTFrame.fixture(seq: 17, shown: 1, width: 640, height: 320,
             binding: UUID(), stride: 2560, pixels: Data(repeating: 255, count: 2560 * 320))
         let native = RTModel(key: "dummy", environment: ["MIMI_RT_EDGE":"320"],
-                             configuration: config, toolsEnabled: true)
+                             configuration: config, toolsEnabled: true, legacyChat: true)
         defer { native.cancel() }
         for completed in [1, 0] {
             let batch = try await native.decide(goal: "fixture", frame: frame)
@@ -249,6 +250,103 @@ extension ModelTests {
         precondition(values["prompt_tokens"] == 12 && values["completion_tokens"] == 3 && values["total_tokens"] == 15)
         precondition(values["prompt_cache_hit_tokens"] == 0 && values["image_tokens"] == 6 && values["reasoning_tokens"] == 1)
         print("Offline URLSession transport PASS")
+    }
+}
+
+@available(macOS 14, *)
+private final class HighProtocol: URLProtocol, @unchecked Sendable {
+    static let reason: [String:Any] = ["type":"reasoning","id":"r","content":[["type":"reasoning_text","text":"fixture"]]]
+    static let click: [String:Any] = ["type":"function_call","name":"click","arguments":"{\"x\":319,\"y\":7}",
+                                      "call_id":"c","status":"completed"]
+    static let key: [String:Any] = ["type":"function_call","name":"pressKey","arguments":"{\"key\":\"Tab\"}",
+                                    "call_id":"k","status":"completed"]
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        precondition(request.url?.path == "/responses")
+        let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                   headerFields: ["Content-Type":"text/event-stream"])!
+        client!.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+        let output = [Self.reason, Self.click, Self.key]
+        var events: [[String:Any]] = [["type":"response.reasoning_text.delta","delta":"fixture"]]
+        for (index, item) in output.enumerated() {
+            events.append(["type":"response.output_item.done","output_index":index,"item":item])
+        }
+        events.append(["type":"response.completed","response":["output":output,"status":"completed",
+            "usage":["output_tokens_details":["reasoning_tokens":3]]] as [String:Any]])
+        for event in events {
+            let bytes = Data("data: ".utf8) + (try! JSONSerialization.data(withJSONObject: event)) + Data("\r\n\r\n".utf8)
+            client!.urlProtocol(self, didLoad: bytes.prefix(9))
+            client!.urlProtocol(self, didLoad: bytes.dropFirst(9))
+        }
+        client!.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@available(macOS 14, *)
+extension ModelTests {
+    static func high() async throws {
+        var stream = RTActionStream(width: 320, height: 160, wire: try RTWire(["MIMI_RT_API":"responses"]))
+        let items = RTResponseItems()
+        stream.items = items
+        var delivered = [RTCommand]()
+        items.deliver = { delivered += $0 }
+        func feed(_ object: [String:Any]) throws {
+            let bytes = try JSONSerialization.data(withJSONObject: object)
+            _ = try stream.feed(Data("data: ".utf8) + bytes + Data("\n\n".utf8))
+        }
+        try feed(["type":"response.function_call_arguments.done","arguments":"{}"])
+        precondition(delivered.isEmpty)
+        try feed(["type":"response.output_item.done","output_index":0,"item":HighProtocol.click])
+        precondition(delivered.map(\.op) == ["click"] && stream.responseOutput == nil)
+        do {
+            try feed(["type":"response.output_item.done","output_index":1,"item":HighProtocol.click])
+            fatalError("duplicate call")
+        } catch {}
+        precondition(delivered.count == 1)
+        for event in ["response.incomplete","response.failed","error"] {
+            do { try feed(["type":event]); fatalError("accepted incomplete") } catch {}
+        }
+        do { _ = try items.finish(["status":"completed","output":[]]); fatalError("output mismatch") } catch {}
+        for demand in [false,true] {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [HighProtocol.self]
+            let model = RTModel(key:"dummy", environment:["MIMI_RT_API":"chat","MIMI_RT_TOKENS":"32",
+                "MIMI_RT_EDGE":"320","MIMI_RT_POLICY":"focus"], configuration:config, toolsEnabled:true,
+                onDemand:demand, desktop:true)
+            defer { model.cancel() }
+            let frame = RTFrame.fixture(seq:1, shown:1, width:640, height:320, binding:UUID(),
+                stride:2560, pixels:Data(repeating:0,count:2560*320))
+            let (stream, sink) = AsyncThrowingStream<[RTCommand],Error>.makeStream()
+            let result = try await model.flow(goal:"fixture", frame:frame, requestID:1, sink:sink)
+            var groups = [[RTCommand]]()
+            for try await batch in stream { groups.append(batch) }
+            precondition(groups.map(\.count) == (demand ? [2] : [1,1]))
+            precondition(groups.flatMap { $0 } == result.commands && result.commands[0].x == 639)
+            precondition(result.timings["reasoning_tokens"] == 3)
+            try model.commit(result, completed:1)
+            func body() throws -> [String:Any] {
+                let request = try model.makeRequest(goal:"fixture", width:8, height:4, base64:"AQ==")
+                return try JSONSerialization.jsonObject(with: request.httpBody!) as! [String:Any]
+            }
+            let next = try body()
+            precondition(next["model"] as? String == "deepseek-flash" && next["stream"] as? Bool == true)
+            precondition((next["reasoning"] as? [String:String])?["effort"] == "high")
+            precondition(next["max_output_tokens"] as? Int == 8192 && next["thinking"] == nil)
+            let tools = next["tools"] as! [[String:Any]]
+            precondition(tools.count == 11 && tools.allSatisfy { $0["type"] as? String == "function" && $0["name"] != nil })
+            let input = next["input"] as! [[String:Any]]
+            precondition(input.count == 6 && input[1]["type"] as? String == "reasoning")
+            precondition(input[4]["call_id"] as? String == "c" && (input[4]["output"] as! String).contains("1/1"))
+            let parts = input[5]["output"] as! [[String:Any]]
+            precondition(input[5]["call_id"] as? String == "k" && (parts[0]["text"] as! String).contains("0/1"))
+            precondition(parts.last?["image_url"] as? String == "data:image/png;base64,AQ==")
+            model.resetContext()
+            let fresh = try body()["input"] as! [[String:Any]]
+            precondition(fresh.count == 1)
+        }
+        print("High Responses offline PASS")
     }
 }
 #endif

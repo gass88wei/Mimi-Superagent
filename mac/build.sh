@@ -86,6 +86,7 @@ fi
 ROOT_DIR=$(dirname "$MAC_DIR")
 RT_RES="$APP/Contents/Resources/Realtime"
 mkdir -p "$RT_RES"
+cp "$ROOT_DIR/frontend/web/shared/browser_runtime/pointer-beam.js" "$ROOT_DIR/frontend/web/shared/optical/motion-v4.js" "$RT_RES/"
 cp "$ROOT_DIR/frontend/web/shared/optical/sweep05-v45.js" "$ROOT_DIR/tools/realtime/visual_overlay.js" "$RT_RES/"
 cp "$MAC_DIR/tools.py" "$APP/Contents/Resources/tools.py"
 cp "$MAC_DIR/tool-help.html" "$APP/Contents/Resources/tool-help.html"

@@ -6,11 +6,13 @@ import WebKit
 @MainActor final class RTOptical: NSObject, WKNavigationDelegate {
     private let pid: Int32
     private let windowID: UInt32
+    private let displayID: CGDirectDisplayID?
     private let binding: CGRect?
     private var dimensions: CGSize?
     private var frameSeq = -1
     private var newest = -1
-    private var pending: (x: Int, y: Int, size: CGSize, at: Double)?
+    private var pending: (x: Int, y: Int, size: CGSize, at: Double, op: String, end: CGPoint)?
+    private var payload: String?
     private var confirmed: (point: CGPoint, extent: CGSize, at: Double)?
     private var ended = false
     private var ready = false
@@ -31,10 +33,11 @@ import WebKit
         return rect
     }
 
-    init(pid: Int32, windowID: UInt32) {
+    init(pid: Int32, windowID: UInt32, displayID: CGDirectDisplayID? = nil) {
+        self.displayID = displayID
         self.pid = pid
         self.windowID = windowID
-        binding = Self.bounds(pid, windowID)
+        binding = displayID.map { CGDisplayBounds($0) } ?? Self.bounds(pid, windowID)
         super.init()
         guard let rect = binding else { omit("target unavailable"); return }
         let scale = min(1, 1280 / max(rect.width, rect.height))
@@ -44,6 +47,16 @@ import WebKit
         Task { [weak self] in
             let scripts = await Task.detached { () -> String? in
                 guard let root = resources else { return nil }
+                if displayID != nil {
+                    guard var module = try? String(contentsOf: root.appendingPathComponent("pointer-beam.js"), encoding: .utf8)
+                    else { return nil }
+                    for name in ["motion-v4.js","sweep05-v45.js"] {
+                        guard let data = try? Data(contentsOf: root.appendingPathComponent(name)) else { return nil }
+                        module = module.replacingOccurrences(of: "../optical/" + name,
+                            with: "data:text/javascript;base64," + data.base64EncodedString())
+                    }
+                    return module
+                }
                 return try? ["sweep05-v45.js", "visual_overlay.js"].map {
                     try String(contentsOf: root.appendingPathComponent($0), encoding: .utf8)
                 }.joined(separator: "\n")
@@ -58,6 +71,19 @@ import WebKit
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 320))
         web = view
         view.navigationDelegate = self
+        if displayID != nil {
+            view.setValue(false, forKey: "drawsBackground")
+            view.loadHTMLString("""
+            <body style="margin:0;overflow:hidden;background:transparent">
+            <div id="target" style="width:100vw;height:100vh"></div>
+            <script type="module">
+            \(scripts)
+            const beam = mountPointerOverlay({root:document.body,img:document.getElementById("target")});
+            window.hit = payload => { beam.syncBounds(); beam.update(payload); };
+            </script>
+            """, baseURL: nil)
+            return
+        }
         view.loadHTMLString("""
         <body style="margin:0;background:#0c1526;overflow:hidden">
         <canvas width="640" height="640" style="width:100%;display:block"></canvas>
@@ -94,6 +120,7 @@ import WebKit
             return
         }
         guard let seq = event["seq"] as? Int, seq >= 0 else { return }
+        let action = event["action_id"] as? Int ?? seq
         switch kind {
         case "frame":
             guard seq > frameSeq else { return }
@@ -104,19 +131,39 @@ import WebKit
                 dimensions = CGSize(width: w, height: h)
             }
         case "post":
-            guard seq > newest else { return }
-            newest = seq
+            guard action > newest else { return }
+            newest = action
             pending = nil
             guard let size = dimensions, let x = event["x"] as? Int, let y = event["y"] as? Int,
                   x >= 0, y >= 0, CGFloat(x) < size.width, CGFloat(y) < size.height else { return }
-            pending = (x, y, size, event["at"] as? Double ?? CACurrentMediaTime())
+            let op = event["op"] as? String ?? "click"
+            guard !["pressKey","typeText"].contains(op) else { return }
+            let end = CGPoint(x: event["x2"] as? Int ?? x, y: event["y2"] as? Int ?? y)
+            pending = (x, y, size, event["at"] as? Double ?? CACurrentMediaTime(), op, end)
         case "receipt":
-            guard seq == newest, let post = pending else { return }
+            guard action == newest, let post = pending else { return }
             pending = nil
             let now = CACurrentMediaTime()
             let at = event["at"] as? Double ?? now
             guard event["ok"] as? Bool == true, at >= post.at, now >= at,
                   now - post.at < 1 else { return }
+            if displayID != nil {
+                let start = CGPoint(x: post.x, y: post.y)
+                let drag = post.op == "drag"
+                func sample(_ p: CGPoint, _ state: String, _ index: Int) -> [String: Any] {
+                    ["x":p.x + 0.5,"y":p.y + 0.5,"state":state,"confirmed":true,
+                     "seq":action * 2 + index,"action_id":action,"monotonic_ms":at * 1000,
+                     "source_kind":"observed_execution","scene_generation":1,"window_generation":1]
+                }
+                let click = ["click","doubleClick","rightClick"].contains(post.op)
+                let events = drag ? [sample(start,"drag_start",0),sample(post.end,"drag_end",1)]
+                                  : [sample(start,click ? "click" : "move",0)]
+                let packet: [String:Any] = ["version":"browser-pointer-batch/1","events":events,
+                    "handle":"mac","generation":1,"scene_generation":1,"window_generation":1,
+                    "owner":"agent","connected":true,"viewport":["width":post.size.width,"height":post.size.height]]
+                guard let data = try? JSONSerialization.data(withJSONObject: packet) else { return }
+                payload = String(decoding: data, as: UTF8.self)
+            }
             // Letterbox the original top-left pixel space into the fixed V4.5 canvas.
             let s = 640 / max(post.size.width, post.size.height)
             let point = CGPoint(x: 320 + (CGFloat(post.x) + 0.5 - post.size.width / 2) * s,
@@ -135,7 +182,13 @@ import WebKit
     }
 
     private func sideFrame() -> CGRect? {
-        guard let rect = binding, Self.bounds(pid, windowID) == rect else { return nil }
+        guard let rect = binding else { return nil }
+        if let displayID {
+            guard CGDisplayIsActive(displayID) != 0, CGDisplayBounds(displayID) == rect else { return nil }
+            return CGRect(x:rect.minX, y:CGDisplayBounds(CGMainDisplayID()).height - rect.maxY,
+                          width:rect.width, height:rect.height)
+        }
+        guard Self.bounds(pid, windowID) == rect else { return nil }
         let target = CGRect(x: rect.minX, y: CGDisplayBounds(CGMainDisplayID()).height - rect.maxY,
                             width: rect.width, height: rect.height)
         var best: CGRect?
@@ -162,20 +215,33 @@ import WebKit
                                       backing: .buffered, defer: false)
         if panel == nil {
             panel = window
-            window.level = .normal
+            window.level = displayID == nil ? .normal : .statusBar
+            if displayID != nil {
+                window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+                window.isOpaque = false
+            }
             window.hasShadow = false
             window.ignoresMouseEvents = true
             window.hidesOnDeactivate = false
             window.animationBehavior = .none
-            window.backgroundColor = .black
+            window.backgroundColor = displayID == nil ? .black : .clear
             let label = NSTextField(labelWithString: "注入已确认 · 命中未验证")
             label.textColor = .white
             label.font = .systemFont(ofSize: 12)
             label.frame.origin = CGPoint(x: 8, y: 4)
-            window.contentView?.addSubview(label)
+            if displayID == nil { window.contentView?.addSubview(label) }
             window.contentView?.addSubview(web)
         }
         window.setFrame(frame, display: false)
+        if displayID != nil, let payload {
+            web.frame = CGRect(origin: .zero, size: frame.size)
+            renderedAt = hit.at
+            window.orderFrontRegardless()
+            web.evaluateJavaScript("window.hit(\(payload))") { [weak self] _, error in
+                if error != nil { self?.omit("renderer error") }
+            }
+            return
+        }
         web.frame = CGRect(x: 0, y: 26, width: frame.width, height: frame.width)
         // Keep below the normal-level target even during a move between bounds checks.
         let reset = !window.isVisible

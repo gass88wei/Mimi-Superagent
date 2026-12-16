@@ -13,6 +13,7 @@ import AppKit
         let pid: Int32
         let id: UInt32
         let title: String
+        var displayID: CGDirectDisplayID? = nil
     }
     private let panel = NSWindow(contentRect: .zero, styleMask: [.titled, .closable],
                                  backing: .buffered, defer: false)
@@ -23,7 +24,7 @@ import AppKit
     private let profile = NSPopUpButton()
     private let settings = NSTextField(wrappingLabelWithString: " ")
     private let goal = NSTextField()
-    private let continuous = NSButton(checkboxWithTitle: "连续操作（仅文字目标）", target: nil, action: nil)
+    private let continuous = NSButton(checkboxWithTitle: "连续操作（最多 10 次）", target: nil, action: nil)
     private let speechButton = NSButton(title: "语音开始", target: nil, action: nil)
     private var optical: RTOptical?
     private let consent = NSButton(checkboxWithTitle: "允许向模型上传所选窗口画面，并在该窗口最多操作 1 次", target: nil, action: nil)
@@ -39,15 +40,16 @@ import AppKit
     private var receipts = Set<Int>()
     private var feedback = Set<Int>()
     private var spokenFinal = false
+    private var listening: Task<Void, Never>?
 
     private var sessionEnvironment: [String: String] {
         var env = ProcessInfo.processInfo.environment
         let preset: (String, String, String)
+        env["MIMI_RT_POLICY"] = "full"
         switch profile.indexOfSelectedItem {
         case 1: preset = ("full", "544", "jpeg")
         case 2: preset = ("full", "640", "png")
         case 3: preset = ("full", "0", "png")
-        case 4: preset = ("adaptive", "640", "png")
         default: return env
         }
         (env["MIMI_RT_POLICY"], env["MIMI_RT_EDGE"], env["MIMI_RT_FORMAT"]) = preset
@@ -144,13 +146,13 @@ import AppKit
         return """
         本次配置 · FPS \(value("FPS", ["30", "60", "120", "adaptive"])) · 缓冲 \(value("BUFFER", ["copy", "pool"]))
         \(policy) · \(edge) · \(format) · 质量 \(number("QUALITY", 1...100)) · 预编码 \(value("PREENCODE", ["0", "1"], "1"))
-        chat · 原生工具 · 细节 \(value("DETAIL", ["auto", "low", "original"], "auto")) · 256 tokens · 流式开启
+        Responses · DeepSeek Flash High · 细节 \(value("DETAIL", ["auto", "low", "original"], "auto")) · 8192 tokens · 流式
         """
     }
 
     private override init() {
         super.init()
-        panel.title = "Mimi · 视觉操作 V4.5"
+        panel.title = "Mimi · 实时视觉 V3"
         panel.isReleasedWhenClosed = false
         panel.isRestorable = false
         panel.delegate = self
@@ -158,13 +160,13 @@ import AppKit
         remember.target = self
         remember.action = #selector(rememberChanged)
         rememberChanged()
-        profile.addItems(withTitles: ["启动默认", "快速 JPEG 544", "均衡 PNG 640", "精细 PNG 原尺寸", "自适应 PNG 640"])
+        profile.addItems(withTitles: ["启动默认", "快速 JPEG 544", "均衡 PNG 640", "精细 PNG 原尺寸"])
         profile.target = self
         profile.action = #selector(profileChanged)
         profileChanged()
         goal.placeholderString = "输入操作目标，或直接选择语音开始"
         picker.target = self
-        picker.action = #selector(changed)
+        picker.action = #selector(modeChanged)
         func button(_ title: String, _ action: Selector) -> NSButton {
             NSButton(title: title, target: self, action: action)
         }
@@ -178,7 +180,7 @@ import AppKit
         let actions = NSStackView(views: [button("开始", #selector(startText)),
             speechButton, button("取消", #selector(cancel))])
         let note = NSTextField(wrappingLabelWithString:
-            "可在所选窗口移动指针、点击、拖动、滚动、输入文字或按键。\n中文语音由本机 18766 端口识别，临时转写仅供预判，定稿后才允许操作。\n手动输入即接管，也可点菜单栏 Mimi。恢复需重新授权并开始新会话。")
+            "可在所选窗口或整块显示器跨应用移动指针、点击、拖动、滚动、输入文字或按键。\n中文语音由本机 18766 端口识别，定稿后才操作。连续模式持续监听改口，最多 30 秒。\n手动输入即接管，也可点菜单栏 Mimi。恢复需重新授权并开始新会话。")
         let options = NSStackView(views: [remember, button("忘记", #selector(forget)), profile])
         let stack = NSStackView(views: [row, key, options, leaseInfo, goal, note, settings, continuous, consent, actions, info, transcript])
         stack.orientation = .vertical
@@ -226,25 +228,30 @@ import AppKit
         updateExpiry()
         fit(NSScreen.main?.visibleFrame.size ?? NSSize(width: 496, height: 720))
         panel.center()
+        NSApp.unhide(nil)
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
 
     @objc private func modeChanged() {
         let multi = continuous.state == .on
-        speechButton.isEnabled = !multi
-        consent.title = multi
-            ? "允许向模型上传所选窗口画面，并在该窗口 30 秒内最多操作 10 次"
-            : "允许向模型上传所选窗口画面，并在该窗口最多操作 1 次"
+        let index = picker.indexOfSelectedItem - 1
+        let desktop = targets.indices.contains(index) && targets[index].displayID != nil
+        let scope = desktop ? "整块显示器画面并跨应用操作" : "所选窗口画面并仅在窗口内操作"
+        consent.title = "允许向 DeepSeek 上传" + scope + (multi ? "（30 秒内 10 次）" : "（最多 1 次）")
         changed()
     }
 
     @objc private func changed() { consent.state = .off }
     @objc private func refresh() {
         changed()
-        targets = windows()
+        targets = NSScreen.screens.compactMap { screen -> Target? in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 else { return nil }
+            return Target(pid: 0, id: 0, title: "完整桌面 · " + screen.localizedName + " · " + String(id), displayID: id)
+        } + windows()
         picker.removeAllItems()
-        picker.addItems(withTitles: ["请选择可见窗口"] + targets.map(\.title))
+        picker.addItems(withTitles: ["请选择显示器或可见窗口"] + targets.map(\.title))
+        modeChanged()
     }
     @objc private func startText() { begin(false) }
     @objc private func startVoice() { begin(true) }
@@ -266,6 +273,8 @@ import AppKit
         epoch += 1
         launch?.cancel()
         launch = nil
+        listening?.cancel()
+        listening = nil
         voice?.stop()
         voice = nil
         let old = product
@@ -284,17 +293,17 @@ import AppKit
 
     private func begin(_ speech: Bool) {
         let multi = continuous.state == .on
-        guard !speech || !multi else { return }
         let limit = multi ? 10 : 1
         let index = picker.indexOfSelectedItem - 1
         let text = speech ? "" : goal.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard targets.indices.contains(index), consent.state == .on,
               speech || !text.isEmpty else {
-            status("请选择窗口、指定目标，并勾选授权。")
+            status("请选择显示器或窗口、指定目标，并勾选授权。")
             return
         }
         let target = targets[index]
-        guard windows().contains(target), let app = NSRunningApplication(processIdentifier: target.pid) else {
+        let app = target.displayID == nil ? NSRunningApplication(processIdentifier: target.pid) : nil
+        guard target.displayID.map({ CGDisplayIsActive($0) != 0 }) ?? (windows().contains(target) && app != nil) else {
             refresh()
             status("窗口已变化，请重新选择。")
             return
@@ -309,7 +318,7 @@ import AppKit
         approvals = 0
         receipts.removeAll()
         feedback.removeAll()
-        optical = RTOptical(pid: target.pid, windowID: target.id)
+        optical = RTOptical(pid: target.pid, windowID: target.id, displayID: target.displayID)
         spokenFinal = false
         transcript.stringValue = " "
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -320,17 +329,21 @@ import AppKit
         item?.menu = menu
         status("切换中")
         panel.orderOut(nil)
-        NSApp.yieldActivation(to: app)
-        app.activate(options: [])
+        if let app {
+            NSApp.yieldActivation(to: app)
+            app.activate(options: [])
+        } else {
+            NSApp.deactivate()
+        }
         launch = Task { [weak self] in
             guard let self else { return }
             do {
                 for _ in 0..<20 {
                     try await Task.sleep(for: .milliseconds(50))
-                    if app.isActive { break }
+                    if app?.isActive ?? true { break }
                 }
                 guard self.epoch == token else { return }
-                guard app.isActive, self.windows().first(where: { $0.pid == target.pid }) == target else {
+                if let app, !app.isActive || self.windows().first(where: { $0.pid == target.pid }) != target {
                     self.end("请先将所选窗口置于应用最前方，再重新开始。", "inactive")
                     self.show()
                     return
@@ -342,7 +355,7 @@ import AppKit
                 }
                 let session = RTProduct(pid: target.pid, windowID: target.id, key: secret, goal: text,
                     limit: limit, seconds: multi ? 30 : 45, optical: false, expiry: expiry, environment: environment,
-                    toolsEnabled: true, emit: { [weak self] event in
+                    toolsEnabled: true, displayID: target.displayID, emit: { [weak self] event in
                         guard let self, self.epoch == token else { return }
                         let kind = event["kind"] as? String
                         if kind != "stopped" { self.optical?.ingest(event) }
@@ -354,6 +367,9 @@ import AppKit
                         case "visual_feedback_observed", "feedback":
                             if let id = (event["action_id"] ?? event["seq"]) as? Int { self.feedback.insert(id) }
                         case "stopped":
+                            self.listening?.cancel()
+                            self.voice?.stop()
+                            self.voice = nil
                             let count = self.receipts.count
                             let observed = self.feedback.intersection(self.receipts).count
                             let message = "L1 已投递 \(count) 次，L3 画面反馈 \(observed) 次，目标是否达成未知。"
@@ -369,7 +385,7 @@ import AppKit
                         default: break
                         }
                     }, confirm: { [weak self] _, _ in
-                        guard let self, self.epoch == token, self.approvals < limit, app.isActive,
+                        guard let self, self.epoch == token, self.approvals < limit, app?.isActive ?? true,
                               !speech || self.spokenFinal else { return false }
                         self.approvals += 1
                         return true
@@ -380,12 +396,22 @@ import AppKit
                 guard self.epoch == token else { session.stop("stale"); return }
                 guard speech else { return }
                 let mic = RTVoice(port: 18766, language: "zh", update: { [weak self] words, final in
-                    guard let self, self.epoch == token, !self.spokenFinal else { return }
+                    guard let self, self.epoch == token, !self.spokenFinal || multi else { return }
                     self.spokenFinal = final
                     let line = (final ? "定稿 " : "临时 ") + words
                     self.transcript.stringValue = line
                     self.status(String(line.prefix(16)))
                     session.intent(words, final: final)
+                    guard final, multi, self.epoch == token else { return }
+                    self.listening = Task { [weak self] in
+                        guard let self, self.epoch == token, !Task.isCancelled else { return }
+                        do { try await self.voice?.start() }
+                        catch {
+                            guard self.epoch == token, !Task.isCancelled else { return }
+                            self.end("语音连接中断", "asr_failed")
+                            self.show()
+                        }
+                    }
                 }, failed: { [weak self] in
                     guard let self, self.epoch == token else { return }
                     self.end("语音识别失败，请检查本机服务和麦克风权限。", "asr_failed")
@@ -415,8 +441,8 @@ import AppKit
         }
         let buttons = Set(titles(stack))
         precondition(buttons.isSuperset(of: ["刷新", "忘记", "开始", "语音开始", "取消", "钥匙串记住 2 小时"]))
-        precondition(c.profile.itemTitles == ["启动默认", "快速 JPEG 544", "均衡 PNG 640", "精细 PNG 原尺寸", "自适应 PNG 640"])
-        let presets = [["full","544","jpeg"], ["full","640","png"], ["full","0","png"], ["adaptive","640","png"]]
+        precondition(c.profile.itemTitles == ["启动默认", "快速 JPEG 544", "均衡 PNG 640", "精细 PNG 原尺寸"])
+        let presets = [["full","544","jpeg"], ["full","640","png"], ["full","0","png"]]
         for (index, preset) in presets.enumerated() {
             c.consent.state = .on
             c.profile.selectItem(at: index + 1)
@@ -425,6 +451,13 @@ import AppKit
             precondition(["POLICY","EDGE","FORMAT"].compactMap { env["MIMI_RT_" + $0] } == preset)
             precondition(c.consent.state == .off)
         }
+        c.targets = [Target(pid: 0, id: 0, title: "Display", displayID: 1)]
+        c.picker.addItems(withTitles: ["请选择", "Display"])
+        c.picker.selectItem(at: 1)
+        c.consent.state = .on
+        c.modeChanged()
+        precondition(c.consent.state == .off && c.consent.title.contains("跨应用") && c.settings.stringValue.contains("High"))
+        c.picker.removeAllItems()
         c.targets = [Target(pid: 1, id: 1, title: "Fixture")]
         c.picker.addItems(withTitles: ["请选择可见窗口", "Fixture"])
         c.picker.selectItem(at: 1)
@@ -434,7 +467,7 @@ import AppKit
         c.consent.state = .on
         c.continuous.state = .on
         c.modeChanged()
-        precondition(!c.speechButton.isEnabled && c.consent.state == .off && c.consent.title.contains("10 次"))
+        precondition(c.speechButton.isEnabled && c.consent.state == .off && c.consent.title.contains("10 次"))
         for size in [NSSize(width: 1024, height: 768), NSSize(width: 300, height: 200)] {
             c.fit(size)
             precondition(!c.panel.isVisible && c.panel.frame.width <= size.width && c.panel.frame.height <= size.height)

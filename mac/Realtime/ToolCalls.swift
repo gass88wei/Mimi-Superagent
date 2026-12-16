@@ -209,6 +209,14 @@ struct RTToolStream {
                          text:(args["key"] ?? args["text"]) as? String ?? "", modifiers:modifiers, callID:id)
     }
 
+    static func decode(id: String, name: String, arguments: String) throws -> [RTCommand] {
+        guard !id.isEmpty, id.utf8.count <= 256, id.utf8.allSatisfy({ $0 > 32 && $0 < 127 }),
+              name.utf8.count <= 32, arguments.utf8.count <= 65536 else { throw ToolError.invalid }
+        var stream = RTToolStream()
+        stream.calls[0] = Call(id: id, name: name, args: arguments)
+        return try stream.finish()
+    }
+
     private func finish() throws -> [RTCommand] {
         var ids = Set<String>()
         var result: [RTCommand] = []

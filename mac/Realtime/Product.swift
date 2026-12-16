@@ -26,14 +26,16 @@ struct RTSessionExpiry {
     init(pid: Int32, windowID: UInt32, key: String, goal: String, limit: Int,
          seconds: Double, optical: Bool, expiry: RTSessionExpiry? = nil,
          environment: [String: String] = ProcessInfo.processInfo.environment,
-         toolsEnabled: Bool,
+         toolsEnabled: Bool, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false,
+         gridOnly: Bool = false,
          emit: @escaping ([String: Any]) -> Void,
          confirm: @escaping (Int, Int) async -> Bool,
          drained: @escaping () -> Void = {}) {
         self.expiry = expiry
-        let observer = optical ? RTOptical(pid: pid, windowID: windowID) : nil
-        runtime = RTRuntime(surface: RTSurface(pid: pid, windowID: windowID),
-                            model: RTModel(key: key, environment: environment, toolsEnabled: toolsEnabled),
+        let observer = optical ? RTOptical(pid: pid, windowID: windowID, displayID: displayID) : nil
+        runtime = RTRuntime(surface: RTSurface(pid: pid, windowID: windowID, displayID: displayID, onDemand: onDemand),
+                            model: RTModel(key: key, environment: environment, toolsEnabled: toolsEnabled,
+                                           onDemand: onDemand, desktop: displayID != nil, gridOnly: gridOnly),
                             goal: goal, limit: limit,
                             seconds: min(seconds, expiry?.remaining() ?? seconds), emit: { event in
             observer?.ingest(event)
@@ -101,7 +103,7 @@ struct RTSessionExpiry {
         var values: [String: String] = [:]
         while let name = args.popFirst() {
             switch name {
-            case "--realtime-native", "--key-stdin", "--key-lease", "--benchmark-grid", "--native-tools":
+            case "--realtime-native", "--key-stdin", "--key-lease", "--benchmark-grid", "--native-tools", "--on-demand":
                 guard flags.insert(name).inserted else { exit(2) }
             case "--pid", "--window", "--seconds", "--limit":
                 guard values[name] == nil, let value = args.popFirst() else { exit(2) }
@@ -109,7 +111,8 @@ struct RTSessionExpiry {
             default: exit(2)
             }
         }
-        guard flags.contains("--realtime-native"), flags.contains("--benchmark-grid"),
+        guard !flags.contains("--on-demand") || flags.contains("--native-tools"),
+              flags.contains("--realtime-native"), flags.contains("--benchmark-grid"),
               flags.contains("--key-stdin") != flags.contains("--key-lease"),
               let pid = Int32(values["--pid"] ?? ""), pid > 0,
               let id = UInt32(values["--window"] ?? ""), id > 0,
@@ -139,7 +142,8 @@ struct RTSessionExpiry {
                 ? "Click the center of the single bright blue square in the 16x16 grid. Immediately repeat for each new blue square for 60 seconds. Only use mouse clicks inside that grid. No code or shortcuts. Stop when the grid has no blue square."
                 : "Click the center of the single bright blue square on this 16 by 16 grid. Output a click in image pixel coordinates.",
             limit: limit, seconds: seconds, optical: false, expiry: expiry,
-            toolsEnabled: flags.contains("--native-tools"), emit: write,
+            toolsEnabled: flags.contains("--native-tools"), onDemand: flags.contains("--on-demand"),
+            gridOnly: true, emit: write,
             confirm: { _, _ in !target.isTerminated }, drained: {
                 // Queue exit behind every event, including metrics delivered after stopped.
                 let status = exitStatus
