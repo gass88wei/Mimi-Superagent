@@ -65,9 +65,19 @@ struct ToolCallsTests {
         }
         for bad in ["window.click([1,2])","await window.click([1,2]); eval(1)",
                     "await app.typeText(1)", "await window.click([true,2])", "await window.click([1,2],{relative:true})",
-                    "await window.click([1,2]); await window.pressKey('Tab')",String(repeating:"await window.click([1,2]);",count:11)] {
+                    "await window.click([1,2]); await window.pressKey('Tab')"] {
             rejected([program(bad)])
         }
+        let series = try batch([program(String(repeating:"await window.click([1,2]);",count:41))])
+        precondition(series.count == 41)
+        let calls = try batch((0..<42).map { call("click",point,$0,"item\($0)") })
+        precondition(calls.count == 42)
+        let text = String(repeating:"文",count:25000)
+        let longText = try batch([call("typeText", #"{"text":"\#(text)"}"#)])
+        precondition(longText.first?.text == text)
+        let scroll = try batch([call("scroll",#"{"x":0,"y":0,"dx":-50,"dy":100}"#)])
+        precondition(scroll.first?.dy == 100)
+        rejected([call("scroll",#"{"x":0,"y":0,"dx":2147483648,"dy":1}"#)])
         rejected([call("click",point,false)])
         rejected([call("done","{}",1)])
         rejected([call("click",point),call("stop","{}",1)])

@@ -237,13 +237,13 @@ extension ModelTests {
         }
         precondition(ids == [89,90])
         model.setNetworkSink { seq, values in sink.yield((seq, values)); sink.finish() }
-        let action = try await model.decide(goal: "fixture", frame: frame, requestID: 91, lastClick: [1,2])
+        let action = try await model.decide(goal: "fixture", frame: newer, requestID: 91, lastClick: [1,2])
         precondition(action.op == "click" && action.x == 639 && action.y == 15)
         precondition(action.timings["request_id"] == 91 && action.timings["image_width"] == 320)
         precondition(action.timings["usage_at"] == nil)
         var iterator = reports.makeAsyncIterator()
         guard let (seq, values) = await iterator.next() else { fatalError("missing network report") }
-        precondition(seq == 17 && values["request_id"] == 91 && values["invalid_stream"] == nil)
+        precondition(seq == 18 && values["request_id"] == 91 && values["invalid_stream"] == nil)
         precondition(values["parsed"] == action.timings["parsed"])
         let stamps = ["build_end","request","headers","first_token","parsed","usage_at","stream_end"].map { values[$0]! }
         precondition(stamps == stamps.sorted())
@@ -334,7 +334,7 @@ extension ModelTests {
             precondition(next["model"] as? String == "deepseek-flash" && next["stream"] as? Bool == true)
             precondition((next["reasoning"] as? [String:String])?["effort"] == "high")
             precondition(next["tool_choice"] as? String == "required")
-            precondition(next["max_output_tokens"] as? Int == 8192 && next["thinking"] == nil)
+            precondition(next["max_output_tokens"] == nil && next["thinking"] == nil)
             let tools = next["tools"] as! [[String:Any]]
             precondition(tools.count == 11 && tools.allSatisfy { $0["type"] as? String == "function" && $0["name"] != nil })
             let input = next["input"] as! [[String:Any]]
@@ -343,6 +343,9 @@ extension ModelTests {
             let parts = input[5]["output"] as! [[String:Any]]
             precondition(input[5]["call_id"] as? String == "k" && (parts[0]["text"] as! String).contains("0/1"))
             precondition(parts.last?["image_url"] as? String == "data:image/png;base64,AQ==")
+            for _ in 0..<12 { try model.commit(result, completed: 2) }
+            let retained = try body()["input"] as! [[String:Any]]
+            precondition(retained.count == 1 + 13 * 5)
             model.resetContext()
             let fresh = try body()["input"] as! [[String:Any]]
             precondition(fresh.count == 1)
@@ -352,15 +355,30 @@ extension ModelTests {
         let request = try grid.makeRequest(goal:"fixture", width:8, height:4, base64:"AQ==")
         let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String:Any]
         let names = (body["tools"] as! [[String:Any]]).compactMap { $0["name"] as? String }
-        precondition(names == ["click","done","stop"] && body["tool_choice"] as? String == "required")
+        precondition(names == ["click","done"] && body["tool_choice"] as? String == "required")
         precondition(!(body["instructions"] as! String).contains("run_code"))
         var empty = RTActionStream(width:8, height:4, wire:try RTWire(["MIMI_RT_API":"responses"]))
         empty.items = RTResponseItems()
-        do {
-            _ = try empty.feed(Data("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n".utf8))
-            fatalError("empty response")
-        } catch {}
+        let idle = try empty.feed(Data("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n".utf8))
+        precondition(idle?.0 == "tools" && empty.commands.isEmpty)
         precondition(empty.diagnostics["no_command"] == 1 && empty.diagnostics["final_calls"] == 0)
+        let series = RTResponseItems()
+        var deliveredIDs = [String]()
+        series.deliver = { deliveredIDs += $0.map(\.callID) }
+        var output = [[String:Any]]()
+        for i in 0..<40 {
+            var item = HighProtocol.click
+            item["call_id"] = "a\(i)"
+            output.append(item)
+        }
+        for i in output.indices.reversed() {
+            try series.receive(["output_index":i,"item":output[i]])
+        }
+        precondition(deliveredIDs == output.map { $0["call_id"] as! String })
+        output[0]["id"] = "metadata-only"
+        _ = try series.finish(["status":"completed","output":output])
+        output[0]["arguments"] = #"{"x":0,"y":0}"#
+        do { _ = try series.finish(["status":"completed","output":output]); fatalError("changed action") } catch {}
         print("High Responses offline PASS")
     }
 }

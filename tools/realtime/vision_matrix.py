@@ -5,8 +5,8 @@ PYTHONPATH=backend:. python3 -m tools.realtime.vision_matrix --rounds 10 \
 
 For live paid trials append --execute --app /absolute/Mimi --target
 /absolute/MimiTarget --out /new/path and supply one key line on stdin, or add --key-lease for Mimi’s local Keychain lease.
-Each arm runs once per seed, rotating the first arm. At most 80 launches,
-90 seconds and 240 actions per app. Stop on failure, never retry takeover.
+Each arm runs once per seed, rotating the first arm. The board owns the scoring window.
+Stop on failure, never retry takeover.
 """
 import argparse
 import asyncio
@@ -18,7 +18,7 @@ from pathlib import Path
 from .native_trials import run_trials
 
 OPTIONS = {
-    "FPS": "30 60 120 adaptive",
+    "FPS": "native adaptive",
     "BUFFER": "copy pool retain",
     "POLICY": "full focus hybrid temporal adaptive",
     "FORMAT": "png jpeg webp gif",
@@ -37,10 +37,12 @@ def arm(spec):
         name, _, value = item.partition("=")
         key = "MIMI_RT_" + name
         valid = value in OPTIONS.get(name, "").split()
+        if name == "FPS" and value.isascii() and value.isdecimal():
+            valid = str(int(value)) == value and 0 < int(value) <= 2**31 - 1
         if name in ("EDGE", "QUALITY") and value.isascii() and value.isdecimal():
             n = int(value)
             valid = str(n) == value and (
-                (n == 0 or 320 <= n <= 1280) if name == "EDGE" else 1 <= n <= 100
+                n >= 0 if name == "EDGE" else 1 <= n <= 100
             )
         if not valid or key in env:
             raise argparse.ArgumentTypeError("invalid or duplicate matrix option")

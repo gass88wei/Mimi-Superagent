@@ -46,8 +46,20 @@ import Foundation
         precondition(audio.count == 1600 && start.duration(to: .now) >= .milliseconds(95))
         for i in 1...40 { precondition(audio.packet(Array(repeating: 0, count: 320)).1 == (i == 40)) }
         var silence = try RTVoiceAudio(format)
-        while !silence.packet(Array(repeating: 0, count: 1024)).1 {}
-        precondition(silence.count == 29 * 16000)
+        for _ in 0..<3 {
+            while !silence.atBoundary {
+                let end = silence.packet(Array(repeating: 0, count: min(silence.capacity, 1024))).1
+                precondition(!end)
+            }
+            silence.nextSegment()
+        }
+        var speech = try RTVoiceAudio(format)
+        while !speech.atBoundary {
+            let end = speech.packet(Array(repeating: 0.25, count: min(speech.capacity, 1024))).1
+            precondition(!end)
+        }
+        speech.nextSegment()
+        precondition(speech.packet(Array(repeating: 0, count: 12800)).1)
         let (slow, limited) = AsyncThrowingStream<[Float], Error>.makeStream(bufferingPolicy: .bufferingOldest(1))
         await RTVoice.play(try AVAudioFile(forReading: url), limited).value
         do {

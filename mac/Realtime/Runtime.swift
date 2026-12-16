@@ -63,15 +63,13 @@ private final class RTFrameSlot: @unchecked Sendable {
     }
     private var actions = [Point: Action]()
     private var barrier: Point?
-    private var feedbackTimer: Task<Void, Never>?
-    private var spokenPosted = false
-    private let limit: Int
-    private let seconds: Double
     private let emit: ([String: Any]) -> Void
     private let confirm: (Int, Int) async -> Bool
 
-    private var deadline: Double?
-    private var timer: Task<Void, Never>?
+    private var started = false
+    // In the grid only the disappearance of the last target can release
+    // another click. Do not spend requests on unrelated desktop activity.
+    private var gridTarget: (frame: RTFrame, point: Point, down: Double)?
     private var decision: Task<Void, Never>?
     private var latest: RTFrame?
     private var baseline: RTFrame? {
@@ -82,6 +80,10 @@ private final class RTFrameSlot: @unchecked Sendable {
     private var unknownCount = 0
 
     private func needsDecision(_ frame: RTFrame) -> Bool {
+        if let target = gridTarget {
+            return frame.shown > target.down &&
+                !target.frame.agrees(with: frame, x: target.point.x, y: target.point.y)
+        }
         guard let baseline else { return true }
         if frame.seq == baseline.seq { return false }
         if let differs { return differs }
@@ -89,11 +91,10 @@ private final class RTFrameSlot: @unchecked Sendable {
         differs = changed
         return changed
     }
-    private var posted = 0
     private var pending = 0
     private var stopped = false
 
-    init(surface: RTSurface, model: RTModel, goal: String, limit: Int, seconds: Double,
+    init(surface: RTSurface, model: RTModel, goal: String,
          emit: @escaping ([String: Any]) -> Void,
          confirm: @escaping (Int, Int) async -> Bool,
          waitForFeedback: Bool = true, drained: @escaping () -> Void = {}) {
@@ -103,8 +104,6 @@ private final class RTFrameSlot: @unchecked Sendable {
         self.model = model
         self.goal = goal
         version = goal.isEmpty ? 0 : 1
-        self.limit = limit
-        self.seconds = seconds
         self.emit = emit
         self.confirm = confirm
     }
@@ -185,8 +184,9 @@ private final class RTFrameSlot: @unchecked Sendable {
             stop("stop")
             return
         }
-        guard !spokenPosted else { return }
-        let next = text.count <= 1500 && text.contains(where: { !$0.isWhitespace }) ? text : ""
+        // An empty ASR prefix is silence, not a new instruction.
+        guard text.contains(where: { !$0.isWhitespace }) else { return }
+        let next = text
         guard !spoken || !next.utf8.elementsEqual(goal.utf8) || self.final != final else { return }
         let key = Self.intentKey(next)
         let compatible = !self.final && key != nil && key == Self.intentKey(goal)
@@ -195,6 +195,8 @@ private final class RTFrameSlot: @unchecked Sendable {
         goal = next
         self.final = final
         if !compatible {
+            gridTarget = nil
+            barrier = nil
             if model.high {
                 model.resetContext()
                 surface.invalidatePending()
@@ -209,18 +211,8 @@ private final class RTFrameSlot: @unchecked Sendable {
     }
 
     func start() async throws {
-        guard deadline == nil, !stopped else { throw CancellationError() }
-        guard limit > 0, seconds.isFinite, seconds > 0,
-              seconds * 1e9 < Double(UInt64.max) else {
-            stop("invalid_limits")
-            throw POSIXError(.EINVAL)
-        }
-        deadline = CACurrentMediaTime() + seconds
-        timer = Task { [weak self, seconds] in
-            do { try await Task.sleep(nanoseconds: UInt64((seconds * 1e9).rounded(.up))) }
-            catch { return }
-            self?.stop("deadline")
-        }
+        guard !started, !stopped else { throw CancellationError() }
+        started = true
         do {
             try await surface.start(onFrame: { [weak self, slot] frame in
                 guard slot.offer(frame) else { return }
@@ -242,8 +234,7 @@ private final class RTFrameSlot: @unchecked Sendable {
         stopped = true
         slot.close()
         surface.cancel()
-        timer?.cancel()
-        feedbackTimer?.cancel()
+        gridTarget = nil
         decision?.cancel()
         wake()
         latest = nil
@@ -268,14 +259,7 @@ private final class RTFrameSlot: @unchecked Sendable {
         }
     }
 
-    private func active() -> Bool {
-        guard !stopped, let deadline else { return false }
-        guard CACurrentMediaTime() < deadline else {
-            stop("deadline")
-            return false
-        }
-        return true
-    }
+    private func active() -> Bool { started && !stopped }
 
     private func observe(_ frame: RTFrame) {
         guard active(), latest.map({ frame.seq > $0.seq }) ?? true else { return }
@@ -302,7 +286,6 @@ private final class RTFrameSlot: @unchecked Sendable {
             actions[point]?.change = (frame.seq, frame.shown)
             feedback(point)
         }
-        if model.high && final && pending == 0 && waiting != nil && hasFeedbackFrame { wake() }
         schedule()
     }
 
@@ -313,50 +296,36 @@ private final class RTFrameSlot: @unchecked Sendable {
         observedCount += 1
         record(["kind": "feedback", "seq": action.frame.seq, "frame_seq": change.seq,
                 "shown": change.shown, "target_changed": true, "visual_feedback_observed": true, "level": "L3"], action.version, id: action.request, action: action.id)
-        if barrier == point { finishFeedback(point, observed: true, action: action) }
-    }
-
-    private func finishFeedback(_ point: Point, observed: Bool, action: Action) {
-        guard !stopped, barrier == point else { return }
-        barrier = nil
-        if !observed {
-            actions.removeValue(forKey: point)
-            unknownCount += 1
-        }
-        feedbackTimer?.cancel()
-        record(["kind": observed ? "visual_feedback_observed" : "visual_feedback_unknown",
-                "seq": action.frame.seq, "level": "L3"], action.version, id: action.request, action: action.id)
-        if pending == 0 && (spokenPosted || posted == limit) {
-            stop(spokenPosted ? "done" : "limit")
-        } else if !observed {
-            stop("feedback_unknown")
-        } else {
-            // A transient L3 change may have reverted before L1 arrived.
-            // Keep the post baseline so that identical pixels cannot retrigger.
+        if barrier == point {
+            barrier = nil
+            record(["kind":"visual_feedback_observed", "seq":action.frame.seq, "level":"L3"],
+                   action.version, id:action.request, action:action.id)
             schedule()
         }
     }
 
     private func receivedDown(_ point: Point, _ down: Double) {
         actions[point]?.down = down
-        feedback(point)
-        if barrier == point {
-            feedbackTimer?.cancel()
-            feedbackTimer = Task { [weak self] in
-                do { try await Task.sleep(nanoseconds: 1_000_000_000) }
-                catch { return }
-                guard let self, let action = self.actions[point] else { return }
-                self.finishFeedback(point, observed: false, action: action)
-            }
+        if model.gridOnly, let action = actions[point], !action.global {
+            gridTarget = (action.frame, point, down)
         }
-        if pending == 0 && barrier == nil && !nativeBatch {
-            if spokenPosted { stop("done") }
-            else if posted == limit { stop("limit") }
+        feedback(point)
+    }
+
+    // Only the current observation is useful after another action changes
+    // the UI. Retire superseded L3 expectations without stopping the session.
+    private func retireSupersededFeedback() {
+        for key in Array(actions.keys) {
+            guard let prior = actions[key], prior.down != nil else { continue }
+            actions.removeValue(forKey: key)
+            unknownCount += 1
+            record(["kind":"visual_feedback_unknown", "seq":prior.frame.seq, "level":"L3"],
+                   prior.version, id:prior.request, action:prior.id)
         }
     }
 
     private func schedule() {
-        guard active(), (!model.high || pending == 0), barrier == nil, !goal.isEmpty, !spokenPosted, decision == nil, posted < limit,
+        guard active(), (!model.high || pending == 0), barrier == nil, !goal.isEmpty, decision == nil,
               final || (!warmed && Self.intentKey(goal) != nil), let frame = latest,
               needsDecision(frame)
         else { return }
@@ -370,6 +339,7 @@ private final class RTFrameSlot: @unchecked Sendable {
             }
             if let queued = slot.take() { observe(queued) }
             guard active(), !Task.isCancelled, let source = latest, needsDecision(source) else { return }
+            gridTarget = nil
             baseline = source
             warmed = speculative
             requestID += 1
@@ -430,7 +400,7 @@ private final class RTFrameSlot: @unchecked Sendable {
                 guard active() else { return }
                 if Task.isCancelled { record(["kind": "stale", "seq": source.seq], revision) }
                 else if speculative && !final { baseline = nil }
-                else { stop("model_failed") }
+                else { stop(model.stopReason(error)) }
             }
         }
     }
@@ -440,14 +410,11 @@ private final class RTFrameSlot: @unchecked Sendable {
     private func highTurn(_ prompt: String, _ source: RTFrame, _ revision: Int) async throws {
         let (stream, sink) = AsyncThrowingStream<[RTCommand], Error>.makeStream()
         let request = requestID
+        if !model.gridOnly { surface.bindKeyboardTarget() }
         let producer = Task {
             try await model.flow(goal: prompt, frame: source, requestID: request, sink: sink)
         }
-        nativeBatch = true
-        defer {
-            producer.cancel()
-            nativeBatch = false
-        }
+        defer { producer.cancel() }
         var completed = 0
         var stale = false
         var terminal: String?
@@ -473,6 +440,11 @@ private final class RTFrameSlot: @unchecked Sendable {
                 let keyboard = ["typeText","pressKey"].contains(command.op)
                 // Ordered editing can change its own pixels. Rebind only keyboard
                 // continuations, with focused-element validation in Surface.
+                if keyboard && completed == 0 && !surface.sameKeyboardTarget() {
+                    record(["kind":"stale","seq":source.seq], revision)
+                    stale = true
+                    break
+                }
                 let basis = keyboard && completed > 0 ? (latest ?? source) : source
                 let progress = Batch()
                 await submit(command, basis, version, progress)
@@ -484,7 +456,6 @@ private final class RTFrameSlot: @unchecked Sendable {
                 try Task.checkCancellation()
                 guard active() else { return }
                 completed += 1
-                if posted == limit { stop("limit"); return }
             }
         }
         try Task.checkCancellation()
@@ -496,36 +467,44 @@ private final class RTFrameSlot: @unchecked Sendable {
         event["seq"] = source.seq
         event["op"] = "tools"
         record(event, revision)
-        if let terminal { stop(terminal); return }
-        try model.commit(result, completed: completed)
-        if stale && completed == 0 && latest?.changed(from: source) != true {
-            stop("stale_action")
+        if !final {
+            // A provisional response without a call could not wait inside the
+            // item loop. Let finalization reconsider even a static screen.
+            baseline = nil
             return
         }
-        // Only the next decision needs a post-action observation. Accept a
-        // relevant frame already received during SSE, or wake on change.
-        if model.onDemand {
-            try await surface.snapshot()
-        } else if completed > 0 && !hasFeedbackFrame {
-            let release = Task { [weak self] in
-                do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
-                self?.wake()
-            }
-            await withCheckedContinuation { waiting = $0 }
-            release.cancel()
+        if terminal == "done" && !model.gridOnly { stop("done"); return }
+        if completed > 0 || (!result.commands.isEmpty && terminal == nil) {
+            try model.commit(result, completed: completed)
         }
-        try Task.checkCancellation()
         if let queued = slot.take() { observe(queued) }
-        baseline = nil
+
+        // A no-op or stale result parks on the observation that produced it.
+        // The stream stays live. New pixels or a new intent drive the next turn.
+        if completed == 0 || terminal == "stop" {
+            baseline = terminal == "stop" ? (latest ?? source) : source
+            record(["kind":"waiting_for_frame","seq":source.seq], revision)
+        }
+        if model.onDemand {
+            // The reference arm has no SCStream to deliver the next target.
+            // Refresh only the observation; never resubmit unchanged pixels.
+            repeat {
+                try Task.checkCancellation()
+                guard active() else { return }
+                do { try await surface.snapshot() }
+                catch {
+                    if !Task.isCancelled { stop("capture_failed") }
+                    return
+                }
+                if let queued = slot.take() { observe(queued) }
+            } while latest.map({ !needsDecision($0) }) ?? true
+        } else if completed > 0 && !model.gridOnly && terminal == nil {
+            // Even a non-visual action (e.g. a shortcut) needs its result
+            // returned. A subsequent idle response will wait for a new event.
+            baseline = nil
+        }
     }
 
-    private var lastDown: Double?
-    private var hasFeedbackFrame: Bool {
-        guard let latest, let lastDown, let baseline else { return false }
-        return latest.shown > lastDown && latest.changed(from: baseline)
-    }
-
-    private var nativeBatch = false
     private final class Batch {
         var sent = 0
         var delivered = Set<Int>()
@@ -533,18 +512,15 @@ private final class RTFrameSlot: @unchecked Sendable {
 
     private func batch(_ commands: [RTCommand], _ source: RTFrame, _ revision: Int) async {
         guard !commands.isEmpty else { stop("invalid_decision"); return }
-        nativeBatch = true
         let progress = Batch()
         defer {
-            nativeBatch = false
             var prefix = 0
             while progress.delivered.contains(prefix) { prefix += 1 }
             if progress.sent > 0 { model.acknowledge(commands, completed: prefix) }
-            if pending == 0 && (spokenPosted || posted == limit) { stop(spokenPosted ? "done" : "limit") }
         }
         var points = [Point]()
         for command in commands {
-            guard active(), !Task.isCancelled, version == revision, posted < limit else { break }
+            guard active(), !Task.isCancelled, version == revision else { break }
             // Only disjoint plain clicks can share an observation. Focus, navigation
             // and overlapping targets require a new decision on changed pixels.
             if progress.sent > 0 && (command.op != "click" || !command.modifiers.isEmpty ||
@@ -580,22 +556,26 @@ private final class RTFrameSlot: @unchecked Sendable {
         else { stop("invalid_point"); return }
         func valid() -> Bool {
             if let queued = slot.take() { observe(queued) }
-            guard active(), posted < limit, let frame = latest else { return false }
+            guard active(), let frame = latest else { return false }
+            let keyboard = result.op == "typeText" || result.op == "pressKey"
             guard !Task.isCancelled, final, version == revision,
-                  source.agrees(with: frame, x: x, y: y),
-                  (!global || (model.high && !["typeText","pressKey"].contains(result.op))) || !frame.changed(from: source) else {
+                  keyboard || source.agrees(with: frame, x: x, y: y),
+                  model.high || !global || !frame.changed(from: source) else {
                 record(["kind": "stale", "seq": seq], revision)
                 return false
             }
-            // Match the target ROI used by RTFrame.agrees, including pointer jitter.
+            // Repeated actions in a completed sequence are intentional. Only
+            // fence an unresolved click from a previous decision at this pixel.
             if actions.contains(where: { key, value in
-                abs(key.x - x) <= 16 && abs(key.y - y) <= 16 &&
-                    (!model.high || (!global && !value.global && value.version == revision))
+                if model.high {
+                    return !global && !value.global && value.version == revision &&
+                        value.request != request && key.x == x && key.y == y
+                }
+                return abs(key.x - x) <= 16 && abs(key.y - y) <= 16
             }) {
                 record(["kind": "stale", "seq": seq, "duplicate": true], revision)
                 return false
             }
-            guard actions.count < (model.high ? 32 : 8) else { stop("unresolved_limit"); return false }
             return true
         }
         guard valid() else { return }
@@ -603,10 +583,9 @@ private final class RTFrameSlot: @unchecked Sendable {
         guard valid() else { return }
         guard approved else { stop("declined"); return }
         record(["kind": "authorized", "seq": seq, "x": x, "y": y], revision)
-        guard valid() else { return }
         let validated = CACurrentMediaTime()
         record(["kind": "validated", "seq": seq, "x": x, "y": y, "at": validated], revision)
-        guard valid() else { return }
+        guard active(), !Task.isCancelled, version == revision else { return }
         let at = CACurrentMediaTime()
         do {
             let completion: (Bool, Double) -> Void = { [weak self] ok, down in
@@ -624,16 +603,6 @@ private final class RTFrameSlot: @unchecked Sendable {
                         return
                     }
                     guard ok else { self.stop("post_failed"); return }
-                    if self.model.high {
-                        self.lastDown = down
-                        Task { [weak self] in
-                            try? await Task.sleep(nanoseconds: 1_000_000_000)
-                            guard let self, self.actions.removeValue(forKey: point) != nil else { return }
-                            self.unknownCount += 1
-                            self.record(["kind":"visual_feedback_unknown", "seq":seq, "level":"L3"],
-                                        revision, id:request, action:id)
-                        }
-                    }
                     if let batch {
                         batch.delivered.insert(index)
                         if batch.delivered.count == batch.sent { self.wake() }
@@ -644,34 +613,18 @@ private final class RTFrameSlot: @unchecked Sendable {
             if let batch {
                 try surface.post(command: result, source: source, completion: completion)
                 batch.sent += 1
-                Task { [weak self] in
-                    do { try await Task.sleep(nanoseconds: 1_000_000_000) }
-                    catch { return }
-                    guard let self, let action = self.actions[point], action.id == id,
-                          action.down == nil else { return }
-                    self.stop("receipt_timeout")
-                }
             } else {
                 try surface.post(x: x, y: y, source: source, completion: completion)
             }
-            posted += 1
             pending += 1
-            spokenPosted = spoken && !model.high
-            if batch == nil && (waitForFeedback || spoken || posted == limit) { barrier = point }
+            if model.high { retireSupersededFeedback() }
+            if batch == nil && (waitForFeedback || spoken) { barrier = point }
             actions[point] = Action(id: id, request: request, global: global, frame: source, version: revision)
             lastClick = result.op == "click" ? [x, y] : []
             baseline = latest
             record(["kind": "post", "seq": seq, "x": x, "y": y, "at": at,
                     "op":result.op, "x2":result.x2, "y2":result.y2], revision)
             if barrier != nil && !stopped {
-                // Bound missing L1 separately from the visual wait after delivery.
-                feedbackTimer = Task { [weak self] in
-                    do { try await Task.sleep(nanoseconds: 1_000_000_000) }
-                    catch { return }
-                    guard let self, let action = self.actions[point],
-                          action.id == id, action.down == nil else { return }
-                    self.stop("receipt_timeout")
-                }
                 record(["kind": "feedback_deferred", "seq": seq], revision)
             }
         } catch { stop("post_failed") }

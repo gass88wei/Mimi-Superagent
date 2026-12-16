@@ -45,6 +45,14 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             await compare(None, None, None, Path("fixture"), [4, 5], True)
             self.assertEqual(run.await_count, 1)
 
+    def test_warmup_boundary(self):
+        rows = ROWS + [dict(kind="request_started", seq=7, at=2.99),
+                       dict(kind="network", seq=7, at=4, request=3.2, prompt_tokens=32,
+                            prompt_cache_hit_tokens=24)]
+        result = metrics(BOARD, rows)
+        self.assertEqual(result["scored_requests"], 2)
+        self.assertEqual(result["cache_hit_rate"], 0.75)
+
     def test_repeat_cost(self):
         rows = [{"kind":"request_started", "request_id":i, "seq":7, "intent_version":1, "at":3+i}
                 for i in [1, 2]]
@@ -310,6 +318,8 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             for call in launch.call_args_list:
                 self.assertNotIn("DEEPSEEK_API_KEY", call.kwargs["env"])
                 self.assertNotIn(key, call.args)
+            self.assertNotIn("--limit", launch.call_args.args)
+            self.assertNotIn("--seconds", launch.call_args.args)
             self.assertEqual("--native-tools" in launch.call_args.args, native_tools)
             if lease:
                 self.assertIn("--key-lease", launch.call_args.args)

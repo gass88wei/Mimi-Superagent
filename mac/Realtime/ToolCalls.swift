@@ -69,7 +69,7 @@ private struct Literals {
             if take("}") { return result }
             repeat {
                 let key = try string()
-                guard result.count < 10, result[key] == nil else { throw ToolError.invalid }
+                guard result[key] == nil else { throw ToolError.invalid }
                 try require(":")
                 result[key] = try value(depth + 1)
             } while take(",")
@@ -80,7 +80,6 @@ private struct Literals {
             var result: [Any] = []
             repeat {
                 if result.isEmpty && take("]") { return result }
-                guard result.count < 4 else { throw ToolError.invalid }
                 result.append(try value(depth + 1))
             } while take(",")
             try require("]")
@@ -151,8 +150,6 @@ struct RTToolStream {
     private var calls: [Int: Call] = [:]
     private var closed = false
     private var finished = false
-    private var remaining = 65536
-    private var events = 8192
     init() {}
 
     private static let specs: [(String,[String])] = [
@@ -163,8 +160,8 @@ struct RTToolStream {
     ]
     private static let mods = ["command","control","option","shift"]
     static let guidance = """
-    Use function calls only, in execution order. At most 10 actions per response including any final done or stop.
-    Use latest screenshot pixels (integers 0..65535) in the bound window. Scroll dx/dy are lines -10..10,
+    Use function calls in execution order. Put done or stop last.
+    Use integer coordinates inside the latest image of the bound window. Scroll dx/dy are signed lines,
     positive left/up, not both zero. Keys are single key names, modifiers optional unique command/control/option/shift.
     run_code requires code and a short nonempty description. Only semicolon-separated await window.method(...)
     statements with strict JSON literals. Supported: click([x,y], optional {"mouseButton":"left" or "right","clickCount":1 or 2}),
@@ -178,8 +175,8 @@ struct RTToolStream {
                 switch field {
                 case "modifiers": properties[field] = ["type":"array","uniqueItems":true,"items":["type":"string","enum":mods]] as Object
                 case "text","key","code","description": properties[field] = ["type":"string","minLength":1] as Object
-                case "dx","dy": properties[field] = ["type":"integer","minimum":-10,"maximum":10] as Object
-                default: properties[field] = ["type":"integer","minimum":0,"maximum":65535] as Object
+                case "dx","dy": properties[field] = ["type":"integer","minimum":Int(Int32.min),"maximum":Int(Int32.max)] as Object
+                default: properties[field] = ["type":"integer","minimum":0] as Object
                 }
             }
             let params: Object = ["type":"object","properties":properties,"additionalProperties":false,
@@ -197,10 +194,10 @@ struct RTToolStream {
               Set(modifiers).count == modifiers.count, Set(modifiers).isSubset(of: mods) else { throw ToolError.invalid }
         for field in fields where field != "modifiers" {
             if field == "text" || field == "key" {
-                guard let s = args[field] as? String, !s.isEmpty, s.utf8.count <= (field == "key" ? 64 : 16384) else { throw ToolError.invalid }
+                guard let s = args[field] as? String, !s.isEmpty else { throw ToolError.invalid }
             } else {
-                let range = field.hasPrefix("d") ? -10...10 : 0...65535
-                guard let n = args[field] as? Int, range.contains(n) else { throw ToolError.invalid }
+                guard let n = args[field] as? Int,
+                      (field.hasPrefix("d") ? Int32(exactly: n) != nil : n >= 0) else { throw ToolError.invalid }
             }
         }
         func n(_ k: String) -> Int { args[k] as? Int ?? 0 }
@@ -210,8 +207,7 @@ struct RTToolStream {
     }
 
     static func decode(id: String, name: String, arguments: String) throws -> [RTCommand] {
-        guard !id.isEmpty, id.utf8.count <= 256, id.utf8.allSatisfy({ $0 > 32 && $0 < 127 }),
-              name.utf8.count <= 32, arguments.utf8.count <= 65536 else { throw ToolError.invalid }
+        guard !id.isEmpty, id.utf8.allSatisfy({ $0 > 32 && $0 < 127 }) else { throw ToolError.invalid }
         var stream = RTToolStream()
         stream.calls[0] = Call(id: id, name: name, args: arguments)
         return try stream.finish()
@@ -228,11 +224,10 @@ struct RTToolStream {
             guard parser.i == parser.bytes.count else { throw ToolError.invalid }
             if c.name == "run_code" {
                 guard args.count == 2, let code = args["code"] as? String,
-                      let description = args["description"] as? String, description.utf8.count <= 1024,
+                      let description = args["description"] as? String,
                       !description.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { throw ToolError.invalid }
                 var program = Literals(code)
                 repeat {
-                    guard result.count < 10 else { throw ToolError.invalid }
                     let (op, fields) = try program.statement()
                     result.append(try Self.command(op, fields, c.id))
                 } while program.i < program.bytes.count
@@ -240,30 +235,28 @@ struct RTToolStream {
                 result.append(try Self.command(c.name, args, c.id))
             }
         }
-        guard (1...10).contains(result.count), !result.dropLast().contains(where: { ["done","stop"].contains($0.op) })
+        guard !result.isEmpty, !result.dropLast().contains(where: { ["done","stop"].contains($0.op) })
         else { throw ToolError.invalid }
         return result
     }
 
     private func index(_ value: Any?) throws -> Int {
         guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
-              let i = Int(n.stringValue), (0..<10).contains(i) else { throw ToolError.invalid }
+              let i = Int(n.stringValue), i >= 0 else { throw ToolError.invalid }
         return i
     }
 
     mutating func feed(_ event: [String:Any]) throws -> [RTCommand]? {
         // Any thrown error permanently poisons the stream.
-        events -= 1
-        if finished, events >= 0, event["error"] == nil, let choices = event["choices"] as? [Object], choices.isEmpty { return nil }
+        if finished, event["error"] == nil, let choices = event["choices"] as? [Object], choices.isEmpty { return nil }
         guard !closed else { throw ToolError.invalid }
         closed = true
-        guard events >= 0, event["error"] == nil, let choices = event["choices"] as? [Object],
+        guard event["error"] == nil, let choices = event["choices"] as? [Object],
               choices.count <= 1 else { throw ToolError.invalid }
         guard let choice = choices.first else { closed = false; return nil }
         guard try index(choice["index"] ?? 0) == 0,
               let delta = (choice["delta"] ?? Object()) as? Object,
-              let chunks = (delta["tool_calls"] is NSNull ? [] : delta["tool_calls"] ?? [Object]()) as? [Object],
-              chunks.count <= 10 else { throw ToolError.invalid }
+              let chunks = (delta["tool_calls"] is NSNull ? [] : delta["tool_calls"] ?? [Object]()) as? [Object] else { throw ToolError.invalid }
         var seen = Set<Int>()
         for chunk in chunks {
             let i = try index(chunk["index"])
@@ -272,16 +265,14 @@ struct RTToolStream {
             var call = calls[i] ?? Call()
             for (key, raw) in [("id",chunk["id"]),("name",f["name"]),("arguments",f["arguments"])] {
                 guard let raw = raw, !(raw is NSNull) else { continue }
-                guard let s = raw as? String, s.utf8.count <= remaining else { throw ToolError.invalid }
-                remaining -= s.utf8.count
+                guard let s = raw as? String else { throw ToolError.invalid }
                 switch key {
                 case "id": call.id += s
                 case "name": call.name += s
                 default: call.args += s
                 }
             }
-            guard call.id.utf8.count <= 256, call.name.utf8.count <= 32,
-                  call.id.utf8.allSatisfy({ $0 > 32 && $0 < 127 }) else { throw ToolError.invalid }
+            guard call.id.utf8.allSatisfy({ $0 > 32 && $0 < 127 }) else { throw ToolError.invalid }
             calls[i] = call
         }
         if let reason = choice["finish_reason"], !(reason is NSNull) {

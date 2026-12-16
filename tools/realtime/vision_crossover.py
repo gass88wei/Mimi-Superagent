@@ -4,7 +4,7 @@ PYTHONPATH=backend:. python3 -m tools.realtime.vision_crossover --seeds 11 22 33
 Append --execute --target /absolute/MimiTarget --app /absolute/Mimi --out /new/path
 for paid trials in a prepared visual_test environment. Enter one key at the TTY or pipe one line on stdin.
 Each seed runs all four arms once. A/C retain measure's 160 iterations,
-B/D retain native_trials' 90 s / 240 action limits. No retries.
+B/D use the same board scoring window. No retries.
 A/B still differ in capture, transport (B uses URLSession) and runtime.
 C/D use the default V2 prompt. C decodes baseline PNG before ingress and
 cannot preencode or confirm posted clicks, so both disable click history.
@@ -225,14 +225,15 @@ async def _visual(arm, seed, target, folder, key, bridge, baseline):
 
 
 async def trial(arm, seed, args, folder, key, bridge, baseline):
+    if arm in "BD":
+        rows = await native_trials.run_trials(
+            key, args.app, args.target, folder, [seed], overrides=preset(arm)
+        )
+        if len(rows) != 1 or rows[0]["seed"] != seed:
+            raise ValueError("unpaired result")
+        return metrics(rows[0])
+    # Preserve the historical comparison runner on its original protocol.
     async with asyncio.timeout(130):
-        if arm in "BD":
-            rows = await native_trials.run_trials(
-                key, args.app, args.target, folder, [seed], overrides=preset(arm)
-            )
-            if len(rows) != 1 or rows[0]["seed"] != seed:
-                raise ValueError("unpaired result")
-            return metrics(rows[0])
         return await visual(arm, seed, args.target, folder, key, bridge, baseline)
 
 

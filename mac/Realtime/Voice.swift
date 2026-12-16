@@ -39,15 +39,23 @@ struct RTVoiceAudio {
         return samples
     }
 
-    // Supported Intel and Apple silicon hosts both store Float32 little endian.
+    // mimi-asr/1 accepts 30 seconds per websocket. A segment boundary
+    // never ends an utterance. The caller sends the remainder on the next socket.
+    var capacity: Int { rate * 30 - count }
+    var atBoundary: Bool { capacity == 0 }
+
+    mutating func nextSegment() { count = 0 }
+
     mutating func packet(_ samples: [Float]) -> (Data, Bool) {
-        let chunk = samples.prefix(29 * rate - count)
-        count += chunk.count
-        if chunk.reduce(Float.zero, { $0 + $1 * $1 }) > Float(chunk.count) * 0.0001 {
+        precondition(samples.count <= capacity)
+        count += samples.count
+        if samples.reduce(Float.zero, { $0 + $1 * $1 }) > Float(samples.count) * 0.0001 {
             heard = true
             quiet = 0
-        } else { quiet += chunk.count }
-        return (chunk.withUnsafeBytes { Data($0) }, count == 29 * rate || (heard && quiet >= rate * 4 / 5))
+        } else if heard {
+            quiet += samples.count
+        }
+        return (samples.withUnsafeBytes { Data($0) }, heard && quiet >= rate * 4 / 5)
     }
 }
 
@@ -67,7 +75,7 @@ struct RTVoiceEvent: Decodable {
 
     static func parse(_ data: Data, next: Int, finishing: Bool) throws -> Self {
         let event = try JSONDecoder().decode(Self.self, from: data)
-        guard event.seq == next, event.text.unicodeScalars.count <= 1500,
+        guard event.seq == next,
               event.type == "partial" || (finishing && event.type == "final")
         else { throw URLError(.badServerResponse) }
         return event
@@ -85,6 +93,9 @@ struct RTVoiceEvent: Decodable {
     private var engine: AVAudioEngine?
     private var writer, reader, replay, timer: Task<Void, Never>?
     private var finishing = false
+    private var segmentText: String?
+    private var prefix = ""
+
     private typealias Stream = AsyncThrowingStream<[Float], Error>
     private var sink: Stream.Continuation?
 
@@ -122,6 +133,8 @@ struct RTVoiceEvent: Decodable {
         session?.invalidateAndCancel()
         session = nil
         finishing = false
+        segmentText = nil
+        prefix = ""
     }
 
     private func fail(_ ws: URLSessionWebSocketTask) {
@@ -144,6 +157,58 @@ struct RTVoiceEvent: Decodable {
         return Data(string.utf8)
     }
 
+    private func connect(_ client: URLSession, endpoint: URL, rate: Int) async throws {
+        try Task.checkCancellation()
+        guard session === client else { throw CancellationError() }
+        let ws = client.webSocketTask(with: endpoint)
+        socket = ws
+        finishing = false
+        segmentText = nil
+        ws.resume()
+        timeout(ws, seconds: 5, startup: true)
+        try await ws.send(.string(#"{"op":"start","rate":\#(rate),"format":"f32le","language":"\#(language)"}"#))
+        try RTVoiceEvent.ready(await Self.receive(ws), language: language)
+        try Task.checkCancellation()
+        guard socket === ws else { throw CancellationError() }
+        timer?.cancel()
+        reader = Task { [weak self] in
+            do {
+                var next = 1
+                while !Task.isCancelled {
+                    let data = try await Self.receive(ws)
+                    guard let self, self.socket === ws else { return }
+                    let event = try RTVoiceEvent.parse(data, next: next, finishing: self.finishing)
+                    next += 1
+                    if event.type == "final" {
+                        self.segmentText = event.text
+                        return
+                    }
+                    if event.text.contains(where: { !$0.isWhitespace }) {
+                        self.update(self.prefix + event.text, false)
+                    }
+                }
+            } catch { self?.fail(ws) }
+        }
+    }
+
+    private func closeSegment(final: Bool) async throws {
+        if let ws = socket {
+            finishing = true
+            timeout(ws, seconds: 18)
+            try await ws.send(.string(#"{"op":"end"}"#))
+            await reader?.value
+            try Task.checkCancellation()
+            guard socket === ws, let text = segmentText else { throw URLError(.badServerResponse) }
+            timer?.cancel()
+            reader = nil
+            socket = nil
+            ws.cancel(with: .normalClosure, reason: nil)
+            if text.contains(where: { !$0.isWhitespace }) { prefix += text }
+        }
+        if !prefix.isEmpty { update(prefix, final) }
+        if final { prefix = "" }
+    }
+
     private func begin(_ url: URL?) async throws {
         stop()
         guard (1...65535).contains(port), ["zh","en","ja","ko","yue"].contains(language),
@@ -160,23 +225,11 @@ struct RTVoiceEvent: Decodable {
         config.urlCredentialStorage = nil
         config.httpCookieStorage = nil
         let client = URLSession(configuration: config, delegate: RTLocalOnly(), delegateQueue: nil)
-        let ws = client.webSocketTask(with: endpoint)
-        ws.maximumMessageSize = 32768
         session = client
-        socket = ws
-        ws.resume()
-        timeout(ws, seconds: 5, startup: true)
         do {
-            try await ws.send(.string(#"{"op":"start","rate":\#(audio.rate),"format":"f32le","language":"\#(language)"}"#))
-            try RTVoiceEvent.ready(await Self.receive(ws), language: language)
-            try Task.checkCancellation()
-            guard socket === ws else { throw CancellationError() }
-            let (stream, continuation) = Stream.makeStream(bufferingPolicy: .bufferingOldest(24))
-            continuation.onTermination = { [weak self] reason in
-                if case .finished(.some) = reason {
-                    Task { @MainActor in self?.fail(ws) }
-                }
-            }
+            try await connect(client, endpoint: endpoint, rate: audio.rate)
+            // Keep capturing across segment finalization and reconnects.
+            let (stream, continuation) = Stream.makeStream()
             sink = continuation
             if let file {
                 replay = Self.play(file, continuation)
@@ -184,47 +237,45 @@ struct RTVoiceEvent: Decodable {
                 engine = mic
                 mic.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { @Sendable buffer, _ in
                     do {
-                        guard buffer.format == format else { throw URLError(.cannotDecodeRawData) }
-                        if case .dropped = continuation.yield(try RTVoiceAudio.mono(buffer)) {
-                            continuation.finish(throwing: URLError(.dataLengthExceedsMaximum))
-                        }
+                        continuation.yield(try RTVoiceAudio.mono(buffer))
                     } catch { continuation.finish(throwing: error) }
                 }
                 try mic.start()
             }
-            timeout(ws, seconds: 35)
             writer = Task { [weak self] in
                 do {
                     for try await samples in stream {
-                        guard self?.socket === ws else { return }
-                        let (data, end) = audio.packet(samples)
-                        try await ws.send(.data(data))
-                        if end { break }
+                        guard let self, self.session === client else { return }
+                        var remainder = samples[...]
+                        while !remainder.isEmpty {
+                            try Task.checkCancellation()
+                            if self.socket == nil {
+                                try await self.connect(client, endpoint: endpoint, rate: audio.rate)
+                            }
+                            guard let ws = self.socket else { throw CancellationError() }
+                            // The service accepts binary frames smaller than 64 KiB.
+                            let chunk = remainder.prefix(min(audio.capacity, (65536 - 1) / MemoryLayout<Float>.stride))
+                            let (data, end) = audio.packet(Array(chunk))
+                            remainder = remainder.dropFirst(chunk.count)
+                            try await ws.send(.data(data))
+                            if end || audio.atBoundary {
+                                try await self.closeSegment(final: end)
+                                if end { audio = try RTVoiceAudio(format) }
+                                else { audio.nextSegment() }
+                            }
+                        }
                     }
-                    guard let self, self.socket === ws else { return }
-                    self.closeInput()
-                    self.finishing = true
-                    self.timeout(ws, seconds: 18)
-                    try await ws.send(.string(#"{"op":"end"}"#))
-                } catch { self?.fail(ws) }
-            }
-            reader = Task { [weak self] in
-                do {
-                    var next = 1
-                    while !Task.isCancelled {
-                        let data = try await Self.receive(ws)
-                        guard let self, self.socket === ws else { return }
-                        let event = try RTVoiceEvent.parse(data, next: next, finishing: self.finishing)
-                        next += 1
-                        let final = event.type == "final"
-                        if final { self.stop() }
-                        self.update(event.text, final)
-                        if final { return }
-                    }
-                } catch { self?.fail(ws) }
+                    guard let self, self.session === client, !Task.isCancelled else { return }
+                    try await self.closeSegment(final: true)
+                    if self.session === client { self.stop() }
+                } catch {
+                    guard let self, self.session === client, !Task.isCancelled else { return }
+                    self.stop()
+                    self.failed()
+                }
             }
         } catch {
-            guard socket === ws else { throw CancellationError() }
+            guard session === client else { throw CancellationError() }
             stop()
             throw error
         }

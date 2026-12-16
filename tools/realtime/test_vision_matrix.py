@@ -15,7 +15,8 @@ class Matrix(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 20)
         self.assertEqual([r["arm"] for r in rows[:4]], [1, 2, 2, 1])
         self.assertEqual([r["seed"] for r in rows[:4]], [11, 11, 12, 12])
-        for bad in ("EDGE=319", "QUALITY=101", "KEY=x", "FPS=30,FPS=60"):
+        self.assertEqual(vm.arm("EDGE=4096"), {"MIMI_RT_EDGE":"4096"})
+        for bad in ("EDGE=-1", "QUALITY=101", "KEY=x", "FPS=30,FPS=60"):
             with self.assertRaises(argparse.ArgumentTypeError):
                 vm.arm(bad)
         with self.assertRaises(ValueError):

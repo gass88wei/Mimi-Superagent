@@ -39,10 +39,8 @@ import WebKit
         self.windowID = windowID
         binding = displayID.map { CGDisplayBounds($0) } ?? Self.bounds(pid, windowID)
         super.init()
-        guard let rect = binding else { omit("target unavailable"); return }
-        let scale = min(1, 1280 / max(rect.width, rect.height))
-        dimensions = CGSize(width: max(1, (rect.width * scale).rounded()),
-                            height: max(1, (rect.height * scale).rounded()))
+        guard binding != nil else { omit("target unavailable"); return }
+        // Runtime supplies the actual stream dimensions before the first post.
         let resources = Bundle.main.resourceURL?.appendingPathComponent("Realtime")
         Task { [weak self] in
             let scripts = await Task.detached { () -> String? in
@@ -124,8 +122,8 @@ import WebKit
         if kind == "stopped" {
             ended = true
             pending = nil
-            // Runtime emits limit in the same stack as the final receipt.
-            if event["reason"] as? String != "limit" || confirmed == nil { stop() }
+            // Let the final confirmed action finish rendering on normal completion.
+            if event["reason"] as? String != "done" || confirmed == nil { stop() }
             return
         }
         guard let seq = event["seq"] as? Int, seq >= 0 else { return }

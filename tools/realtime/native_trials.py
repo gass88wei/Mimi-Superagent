@@ -57,6 +57,8 @@ NETWORK = [
 GROUPED = {"network", "frame", "decision", "validated", "post", "receipt"}
 EXTRA = set(VISUAL) | {
     "request_started",
+    "item_ready",
+    "waiting_for_frame",
     "authorized",
     "feedback",
     "feedback_deferred",
@@ -104,12 +106,13 @@ def clean(event, board=False):
         )
     )
     if kind == "network":
-        fields = {"seq", "at", "superseded", "http_status", "invalid_stream", "completed_commands",
+        fields = {"seq", "at", "superseded", "not_sent", "http_status", "invalid_stream", "completed_commands",
                   "final_calls", "no_command", "output_mismatch", *NETWORK}
     else:
         fields.update(("model_ms", "decode_ms"))
     fields.update(
         [
+            "count",
             "state_version",
             "intent_version",
             "frame_seq",
@@ -186,6 +189,10 @@ def clean(event, board=False):
                 "stale_action",
                 "receipt_timeout",
                 "model_failed",
+                "invalid_stream",
+                "provider_failed",
+                "lease_expired",
+                "transport_failed",
                 "post_failed",
                 "capture_failed",
                 "monitor_lost",
@@ -268,10 +275,13 @@ def metrics(board, runtime):
     for identity, row in groups["network"].items():
         if "request" in row:
             requests.setdefault(identity, row["request"])
-    requests.update(starts)
+    # The network clock is authoritative. Preparation can precede turn 1.
+    for identity, at in starts.items():
+        requests.setdefault(identity, at)
     superseded = {key for key, row in groups["network"].items() if row.get("superseded")}
     scheduled = requests.keys() | superseded
-    for key in superseded:
+    not_sent = {key for key, row in groups["network"].items() if row.get("not_sent")}
+    for key in superseded | not_sent:
         requests.pop(key, None)
     scored = {seq for seq, at in requests.items() if start <= at < end}
     posts = {seq for seq, row in groups["post"].items() if start <= row["at"] < end}
@@ -484,6 +494,8 @@ def metrics(board, runtime):
         row = {**groups["decision"].get(key, {}), **groups["network"].get(key, {})}
         h = row.get("prompt_cache_hit_tokens", -1)
         m = row.get("prompt_cache_miss_tokens", -1)
+        if m < 0 and 0 <= h <= row.get("prompt_tokens", -1):
+            m = row["prompt_tokens"] - h
         if min(h, m) >= 0:
             pairs.append((h, m))
     tokens = sum(h + m for h, m in pairs)
@@ -498,8 +510,9 @@ def metrics(board, runtime):
         if row["kind"] == "down" and row["turn"] and row["correct"]:
             samples["l2_visible_to_down"].append((row["down"] - row["shown"]) * 1000)
     delivered = sorted(
-            (row["down"], row["at"]) for row in groups["receipt"].values()
-            if row.get("ok") and start <= row.get("down", -1) < end)
+        (row["down"], row["at"]) for row in groups["receipt"].values()
+        if row.get("ok") and start <= row.get("down", -1) < end
+    )
     for prev, current in itertools.pairwise(delivered):
         span("receipt", "next_down", {"receipt": prev[1], "next_down": current[0]})
         span("action", "next_action", {"action": prev[0], "next_action": current[0]})
@@ -665,7 +678,7 @@ def early_stop(board, runtime):
                   if r["kind"] == "visible" and r["turn"] == 1), None)
     if len(stops) == 1 and start is not None:
         stop = stops[0]
-        if (stop["reason"] in {"feedback_unknown", "model_failed", "done"}
+        if (stop["reason"] in {"feedback_unknown", "model_failed", "invalid_stream", "provider_failed", "transport_failed", "done"}
                 and start <= stop["at"] < start + 60):
             return stop
     return None
@@ -751,10 +764,6 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
                 str(target_proc.pid),
                 "--window",
                 str(ready["window"]),
-                "--seconds",
-                "90",
-                "--limit",
-                "240",
                 "--key-lease" if key_lease else "--key-stdin",
                 "--benchmark-grid",
                 stdin=asyncio.subprocess.DEVNULL if key_lease else asyncio.subprocess.PIPE,
@@ -847,9 +856,8 @@ async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds:
         folder = out / f"round-{index}"
         folder.mkdir(parents=True, exist_ok=False)
         try:
-            async with asyncio.timeout(120):
-                summary = await trial(key, app, target, folder, seed, overrides, key_lease=key_lease,
-                                      native_tools=native_tools, on_demand=on_demand)
+            summary = await trial(key, app, target, folder, seed, overrides, key_lease=key_lease,
+                                  native_tools=native_tools, on_demand=on_demand)
             summary.setdefault("status", "PASS")
         except RoundFailure as exc:
             summary = {"status": "FAIL", "error": str(exc)}
@@ -858,7 +866,7 @@ async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds:
         if native_tools:
             summary["native_tools_requested"] = True
             summary["arm"] = "A" if on_demand else "B"
-            summary["requested"] = {"model": "deepseek-flash", "effort": "high", "budget": 8192}
+            summary["requested"] = {"model": "deepseek-flash", "effort": "high"}
         summary["seed"] = seed
         (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         results.append(summary)

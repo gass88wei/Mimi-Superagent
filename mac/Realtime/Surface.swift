@@ -19,11 +19,12 @@ struct RTCaptureMode {
   let retain: Bool
 
   init(_ env: [String: String]) throws {
-    let rate = env["MIMI_RT_FPS"] ?? "120"
+    let rate = env["MIMI_RT_FPS"] ?? "native"
     let buffer = env["MIMI_RT_BUFFER"] ?? "copy"
-    guard ["30", "60", "120", "adaptive"].contains(rate),
-      ["copy", "pool", "retain"].contains(buffer) else { throw SurfaceError.configuration }
-    fps = Int32(rate) ?? 120
+    guard ["copy", "pool", "retain"].contains(buffer) else { throw SurfaceError.configuration }
+    if rate == "native" || rate == "adaptive" { fps = 0 }
+    else if let n = Int32(rate), n > 0, String(n) == rate { fps = n }
+    else { throw SurfaceError.configuration }
     adaptive = rate == "adaptive"
     retain = buffer == "retain"
     pooled = buffer == "pool" || retain
@@ -232,7 +233,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   private let pid: Int32
   private let windowID: UInt32
   private let displayID: CGDirectDisplayID?
-  private let onDemand: Bool
+  private let onDemand, gridOnly: Bool
   private var snapshotSource: (SCContentFilter, SCStreamConfiguration)?
   private var generation = 0
   private let binding = UUID()
@@ -252,7 +253,8 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   // Main run loop only.
   private var tap: CFMachPort?
 
-  init(pid: Int32, windowID: UInt32, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false) {
+  init(pid: Int32, windowID: UInt32, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false, gridOnly: Bool = false) {
+    self.gridOnly = gridOnly
     self.displayID = displayID
     self.onDemand = onDemand
     self.pid = pid
@@ -315,10 +317,13 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       }
       guard rect.width >= 1, rect.height >= 1, valid(rect) else { throw SurfaceError.target }
       let config = SCStreamConfiguration()
-      let scale = min(1, 1280 / max(rect.width, rect.height))
+      // The independent board scores in its 640-point coordinates. Everywhere
+      // else retain the native capture resolution until explicit user scaling.
+      let scale: CGFloat = gridOnly ? 1 : CGFloat(filter.pointPixelScale)
+      guard scale.isFinite, scale > 0 else { throw SurfaceError.configuration }
       config.width = max(1, Int((rect.width * scale).rounded()))
       config.height = max(1, Int((rect.height * scale).rounded()))
-      config.minimumFrameInterval = CMTime(value: 1, timescale: mode.fps)
+      config.minimumFrameInterval = mode.fps == 0 ? .zero : CMTime(value: 1, timescale: mode.fps)
       config.pixelFormat = kCVPixelFormatType_32BGRA
       config.showsCursor = false
       config.ignoreShadowsSingleWindow = true
@@ -364,7 +369,8 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     try Task.checkCancellation()
     guard let image = sample.imageBuffer else { throw SurfaceError.encoding }
     let now = CACurrentMediaTime()
-    guard accept(image, shown: now, received: now) else { throw SurfaceError.encoding }
+    let shown = Self.displayTime(sample) ?? now
+    guard accept(image, shown: shown, received: now) else { throw SurfaceError.encoding }
   }
 
   func cancel() { finish(nil) }
@@ -394,18 +400,22 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
 
   func stream(_ stream: SCStream, didStopWithError error: Error) { finish("capture_error") }
 
+  private static func displayTime(_ sample: CMSampleBuffer) -> Double? {
+    guard let meta = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+      as? [[SCStreamFrameInfo:Any]])?.first,
+      let raw = meta[.displayTime] as? UInt64, raw > 0 else { return nil }
+    var info = mach_timebase_info_data_t()
+    mach_timebase_info(&info)
+    return Double(raw) * Double(info.numer) / Double(info.denom) / 1e9
+  }
+
   func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
     let received = CACurrentMediaTime()
     guard type == .screen, let image = sample.imageBuffer,
       let meta = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
         as? [[SCStreamFrameInfo: Any]])?.first,
       let status = meta[.status] as? Int, status == SCFrameStatus.complete.rawValue,
-      let raw = meta[.displayTime] as? UInt64, raw > 0,
-      CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA
-    else { return }
-    var info = mach_timebase_info_data_t()
-    mach_timebase_info(&info)
-    let shown = Double(raw) * Double(info.numer) / Double(info.denom) / 1e9
+      let shown = Self.displayTime(sample) else { return }
     _ = accept(image, shown: shown, received: received)
   }
 
@@ -475,7 +485,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     "down":125,"up":126,"arrowleft":123,"arrowright":124,"arrowdown":125,"arrowup":126
   ]
 
-  static func key(_ command: RTCommand) -> (CGKeyCode, CGEventFlags)? {
+  static func key(_ command: RTCommand, desktop: Bool = false) -> (CGKeyCode, CGEventFlags)? {
     guard let code = keys[command.text.lowercased()] else { return nil }
     var flags = CGEventFlags()
     for name in command.modifiers {
@@ -487,7 +497,9 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       default: return nil
       }
     }
-    // Permit local editing/navigation chords only. No app switching or clipboard.
+    // A display session permits cross-application input. A window session
+    // cannot transfer its authorization to a different foreground app.
+    if desktop { return (code, flags) }
     let chord = flags.subtracting(.maskShift)
     if chord == .maskCommand {
       guard [0,6,123,124,125,126].contains(code) else { return nil }
@@ -499,18 +511,21 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     return (code, flags)
   }
 
-  static func accepts(_ c: RTCommand, source: RTFrame, latest: RTFrame) -> Bool {
+  static func accepts(_ c: RTCommand, source: RTFrame, latest: RTFrame, desktop: Bool = false) -> Bool {
     if c.op != "pressKey" && !c.modifiers.isEmpty { return false }
     switch c.op {
     case "typeText","pressKey":
-      guard source.agrees(with: latest, x: 0, y: 0), !latest.changed(from: source) else { return false }
-      if c.op == "pressKey" { return key(c) != nil }
-      return !c.text.isEmpty && c.text.utf8.count <= 16384 && !c.text.utf8.contains(0)
+      // Pixel animations do not identify the input recipient. Window/focus
+      // identity is checked again on the main actor before each key packet.
+      guard source.binding == latest.binding, source.seq <= latest.seq, source.shown <= latest.shown,
+            source.width == latest.width, source.height == latest.height else { return false }
+      if c.op == "pressKey" { return key(c, desktop: desktop) != nil }
+      return !c.text.isEmpty && !c.text.utf8.contains(0)
     case "drag":
       guard source.agrees(with: latest, x: c.x2, y: c.y2),
         c.x != c.x2 || c.y != c.y2 else { return false }
     case "scroll":
-      guard (-10...10).contains(c.dx), (-10...10).contains(c.dy),
+      guard Int32(exactly: c.dx) != nil, Int32(exactly: c.dy) != nil,
         c.dx != 0 || c.dy != 0 else { return false }
     case "click","doubleClick","rightClick","move": break
     default: return false
@@ -552,6 +567,21 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     return (child as! AXUIElement)
   }
 
+  // A blinking cursor or a clock tick should not invalidate keyboard input.
+  // Bind the recipient when choosing the observation, then compare AX identity.
+  @MainActor private var observedFocus: AXUIElement?
+
+  @MainActor func bindKeyboardTarget() {
+    let rect = lock.withLock { bounds }
+    observedFocus = focused(rect)
+  }
+
+  @MainActor func sameKeyboardTarget() -> Bool {
+    let rect = lock.withLock { bounds }
+    guard let observedFocus, let current = focused(rect) else { return false }
+    return CFEqual(observedFocus, current)
+  }
+
   func post(command c: RTCommand, source: RTFrame, completion: @escaping (Bool, Double) -> Void) throws {
     if displayID == nil && c.op == "click" && c.modifiers.isEmpty {
       try post(x: c.x, y: c.y, source: source, completion: completion)
@@ -559,7 +589,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     }
     let (rect, ticket) = try lock.withLock {
       guard !closed, source.binding == binding, let latest,
-        Self.accepts(c, source: source, latest: latest) else { throw SurfaceError.invalidClick }
+        Self.accepts(c, source: source, latest: latest, desktop: self.displayID != nil) else { throw SurfaceError.invalidClick }
       return (bounds, generation)
     }
     DispatchQueue.main.async { [self] in
@@ -572,28 +602,37 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       let start = keyboard ? CGPoint(x: rect.midX, y: rect.midY) : point(c.x, c.y)
       let end = c.op == "drag" ? point(c.x2, c.y2) : start
       var batches = [[CGEvent]]()
+      var cursor = c.text.unicodeScalars.startIndex
+      func keyPacket() throws -> [CGEvent] {
+        let code: CGKeyCode
+        let flags: CGEventFlags
+        var units = [UniChar]()
+        if c.op == "pressKey" {
+          guard let key = Self.key(c, desktop: self.displayID != nil) else { throw SurfaceError.target }
+          (code, flags) = key
+        } else {
+          code = 0
+          flags = []
+          // A CGEvent carries one short Unicode packet. Continue from the
+          // same scalar boundary on the next main-queue turn.
+          while cursor != c.text.unicodeScalars.endIndex {
+            let scalar = c.text.unicodeScalars[cursor]
+            if units.count + scalar.utf16.count > 20 { break }
+            units.append(contentsOf: scalar.utf16)
+            c.text.unicodeScalars.formIndex(after: &cursor)
+          }
+        }
+        return try [true,false].map { down in
+          guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+          else { throw SurfaceError.postAccess }
+          event.flags = flags
+          if !units.isEmpty { event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units) }
+          return event
+        }
+      }
       do {
         if keyboard {
           guard focus != nil else { throw SurfaceError.target }
-          let (code, flags) = c.op == "pressKey" ? Self.key(c)! : (0, CGEventFlags())
-          var chunks = [[UniChar]]()
-          if c.op == "typeText" {
-            var units = [UniChar]()
-            for scalar in c.text.unicodeScalars {
-              if units.count + scalar.utf16.count > 20 { chunks.append(units); units = [] }
-              units.append(contentsOf: scalar.utf16)
-            }
-            chunks.append(units)
-          } else { chunks = [[]] }
-          for chunk in chunks {
-            batches.append(try [true,false].map { down in
-              guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
-              else { throw SurfaceError.postAccess }
-              event.flags = flags
-              if !chunk.isEmpty { event.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk) }
-              return event
-            })
-          }
         } else if c.op == "scroll" {
           guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line,
             wheelCount: 2, wheel1: Int32(c.dy), wheel2: Int32(c.dx), wheel3: 0)
@@ -643,10 +682,16 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
         guard CGPreflightScreenCaptureAccess(), CGPreflightPostEventAccess(),
           self.displayID != nil || NSWorkspace.shared.frontmostApplication?.processIdentifier == self.pid
         else { completion(false, first); return }
+        let packet: [CGEvent]
+        do {
+          if keyboard { packet = try keyPacket() }
+          else { packet = batches[index] }
+        }
+        catch { completion(false, first); return }
         let sent = self.lock.withLock {
           guard !self.closed, ticket == self.generation, let latest = self.latest else { return false }
           if index == 0 {
-            guard Self.accepts(c, source: source, latest: latest) else { return false }
+            guard Self.accepts(c, source: source, latest: latest, desktop: self.displayID != nil) else { return false }
           } else {
             // Earlier chunks change pixels. Continue only in the same focused
             // element and capture geometry, never across a stream replacement.
@@ -654,14 +699,14 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
               latest.width == source.width, latest.height == source.height else { return false }
           }
           if index == 0 { first = CACurrentMediaTime() }
-          for event in batches[index] {
+          for event in packet {
             event.setIntegerValueField(.eventSourceUserData, value: self.marker)
             if self.displayID == nil { event.postToPid(self.pid) }
             else { event.post(tap: .cghidEventTap) }
           }
           return true
         }
-        if sent && index + 1 < batches.count {
+        if sent && c.op == "typeText" && cursor != c.text.unicodeScalars.endIndex {
           DispatchQueue.main.async { deliver(index + 1) }
         } else { completion(sent, first) }
       }

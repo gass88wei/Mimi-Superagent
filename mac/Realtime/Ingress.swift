@@ -111,7 +111,7 @@ final class RTIngress: @unchecked Sendable {
   private func process(_ frame: RTFrame, speculative: Bool) throws -> RTPrepared {
     try check()
     guard ["full","focus","hybrid","adaptive","temporal"].contains(policy),
-      edge == 0 || (320...1280).contains(edge), (1...100).contains(quality),
+      edge >= 0, (1...100).contains(quality),
       ["0","1"].contains(preencode) else { throw RTIngressError.configuration }
     let old = cache?.frame
     if let cache, frame.sameCapture(as: cache.frame) {
@@ -125,7 +125,12 @@ final class RTIngress: @unchecked Sendable {
     // Out-of-order requests get a standalone image and cannot replace history.
     let advances = old.map { frame.seq > $0.seq && frame.shown >= $0.shown } ?? true
     if advances, let cache {
-      if let change = frame.changedRegion(from: cache.frame) {
+      // Full-frame sessions only need a changed/unchanged answer. Avoid
+      // scanning every tile to construct a crop that will never be used.
+      let change = policy == "full"
+        ? (frame.changed(from: cache.frame) ? full : nil)
+        : frame.changedRegion(from: cache.frame)
+      if let change {
         if policy != "full", change != full { previous = cache.frame; diff = change }
       } else {
         try check()

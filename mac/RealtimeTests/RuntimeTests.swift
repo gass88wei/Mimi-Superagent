@@ -31,18 +31,28 @@ struct RTDecision: Sendable {
 
 @available(macOS 14.0, *)
 @MainActor final class RTModel {
-    var high = false, onDemand = false
-    var items: AsyncThrowingStream<[RTCommand], Error>.Continuation?
+    var high = false, onDemand = false, gridOnly = false
+    func stopReason(_ error: Error) -> String { "model_failed" }
+    private(set) var items: AsyncThrowingStream<[RTCommand], Error>.Continuation?
+    private var commands: [RTCommand] = []
+    func yieldCommands(_ batch: [RTCommand]) {
+        commands += batch
+        items?.yield(batch)
+    }
     func resetContext() {}
-    func commit(_ result: RTDecision, completed: Int) throws { prefixes.append(completed) }
+    func commit(_ result: RTDecision, completed: Int) throws {
+        precondition(completed <= result.commands.count)
+        prefixes.append(completed)
+    }
     func flow(goal: String, frame: RTFrame, requestID: Int,
               sink: AsyncThrowingStream<[RTCommand], Error>.Continuation) async throws -> RTDecision {
         items = sink
+        commands = []
         calls.append(frame.seq)
         let (signal, end) = AsyncStream<Void>.makeStream()
         sink.onTermination = { _ in end.finish() }
         for await _ in signal {}
-        return RTDecision(op:"tools",x:0,y:0,timings:[:])
+        return RTDecision(op:"tools",x:0,y:0,timings:[:],commands:commands)
     }
     var network: ((Int, [String: Double]) -> Void)?
     func setNetworkSink(_ sink: @escaping (Int, [String: Double]) -> Void) {
@@ -94,6 +104,8 @@ struct RTDecision: Sendable {
     }
     var invalidations = 0
     func invalidatePending() { invalidations += 1 }
+    func bindKeyboardTarget() {}
+    func sameKeyboardTarget() -> Bool { true }
     func snapshot() async throws {}
     var native = [String]()
     func post(command: RTCommand, source: RTFrame, completion: @escaping (Bool, Double) -> Void) throws {
@@ -123,8 +135,7 @@ struct RTDecision: Sendable {
         let surface = RTSurface(), model = RTModel()
         var events = [[String: Any]]()
         var drained = false
-        let runtime = RTRuntime(surface: surface, model: model, goal: "test", limit: 1,
-                                seconds: 5, emit: { events.append($0) },
+        let runtime = RTRuntime(surface: surface, model: model, goal: "test", emit: { events.append($0) },
                                 confirm: { _, _ in true }, drained: { drained = true })
         try await runtime.start()
         model.supersedeOnce = {
@@ -138,11 +149,14 @@ struct RTDecision: Sendable {
         model.click()
         await until { surface.posts == [3] }
         surface.callbacks[0](true, CACurrentMediaTime())
+        await until { events.contains { $0["kind"] as? String == "receipt" } }
+        precondition(!surface.cancelled)
+        runtime.stop("manual")
         surface.frame(RTFrame(seq: 4, scene: 4))
         model.network?(3, ["request_id": 2])
         await until { drained }
         precondition(surface.posts == [3] && model.calls == [1, 3])
-        precondition(events.contains { $0["reason"] as? String == "limit" })
+        precondition(events.contains { $0["reason"] as? String == "manual" })
         let skipped = events.filter { $0["superseded"] as? Double == 1 }
         precondition(skipped.count == 1 && skipped.first?["request_id"] as? Int == 1)
         let validated = events.filter { $0["kind"] as? String == "validated" }
@@ -152,13 +166,13 @@ struct RTDecision: Sendable {
     static func streamedScheduling() async throws {
         let s = RTSurface(), m = RTModel()
         m.high = true
-        let runtime = RTRuntime(surface:s, model:m, goal:"", limit:5, seconds:8, emit:{ _ in },
+        let runtime = RTRuntime(surface:s, model:m, goal:"", emit:{ _ in },
                                 confirm:{ _,_ in true })
         try await runtime.start()
         s.frame(RTFrame(seq:1,scene:1))
         runtime.updateIntent("点击目标", final:false)
         await until { m.items != nil }
-        m.items?.yield([RTCommand(op:"click",x:30,y:40),RTCommand(op:"typeText",text:"x")])
+        m.yieldCommands([RTCommand(op:"click",x:30,y:40),RTCommand(op:"typeText",text:"x")])
         for _ in 0..<10 { await Task.yield() }
         precondition(s.posts.isEmpty)
         runtime.updateIntent("点击目标", final:true)
@@ -167,12 +181,12 @@ struct RTDecision: Sendable {
         s.callbacks[0](true, CACurrentMediaTime())
         await until { s.posts.count == 2 }
         precondition(s.native == ["click","typeText"])
-        m.items?.yield([RTCommand(op:"pressKey",text:"Tab")])
+        m.yieldCommands([RTCommand(op:"pressKey",text:"Tab")])
         runtime.updateIntent("换目标", final:true)
         s.callbacks[1](false, 0)
         await until { m.calls.count == 2 }
         precondition(s.posts.count == 2 && !s.cancelled && s.invalidations >= 2)
-        m.items?.yield([RTCommand(op:"move",x:70,y:70)])
+        m.yieldCommands([RTCommand(op:"move",x:70,y:70)])
         await until { s.posts.count == 3 }
         s.callbacks[2](true, CACurrentMediaTime())
         s.frame(RTFrame(seq:2,scene:2))
@@ -183,14 +197,40 @@ struct RTDecision: Sendable {
         print("High scheduling offline PASS")
     }
 
+    static func continuousGrid() async throws {
+        let s = RTSurface(), m = RTModel()
+        m.high = true
+        m.gridOnly = true
+        var receipts = 0
+        let runtime = RTRuntime(surface:s, model:m, goal:"grid", emit:{ event in
+            if event["kind"] as? String == "receipt" { receipts += 1 }
+        }, confirm:{ _,_ in true })
+        try await runtime.start()
+        for i in 1...245 {
+            s.frame(RTFrame(seq:2*i, scene:i))
+            await until { m.calls.count == i }
+            m.yieldCommands([RTCommand(op:"click",x:10,y:10)])
+            await until { s.posts.count == i }
+            s.callbacks[i-1](true, CACurrentMediaTime())
+            m.items?.finish()
+            await until { m.prefixes.count == i }
+            runtime.updateIntent("  ", final:false)
+            s.frame(RTFrame(seq:2*i+1, scene:i, outside:1))
+            await until { m.offered.last == 2*i+1 }
+            precondition(m.calls.count == i && !s.cancelled)
+        }
+        precondition(receipts == 245 && s.invalidations == 0)
+        runtime.stop("manual")
+    }
+
     static func main() async throws {
+        try await continuousGrid()
         try await streamedScheduling()
         try await supersededEncoding()
         let s = RTSurface(), m = RTModel()
         var events = [[String: Any]]()
         var approval: CheckedContinuation<Bool, Never>?
-        let r = RTRuntime(surface: s, model: m, goal: "test", limit: 2, seconds: 10,
-                          emit: { events.append($0) }, confirm: { _, _ in
+        let r = RTRuntime(surface: s, model: m, goal: "test", emit: { events.append($0) }, confirm: { _, _ in
             if m.calls.count == 2 { return await withCheckedContinuation { approval = $0 } }
             return true
         }, waitForFeedback: false)
@@ -224,10 +264,11 @@ struct RTDecision: Sendable {
         await until { events.last?["kind"] as? String == "network" }
         precondition(events.last?["seq"] as? Int == 4 && events.last?["elapsed"] as? Double == 2)
         precondition(events.last?["bad"] == nil)
-        s.frame(RTFrame(seq: 7, scene: 7))
         s.callbacks.reversed().forEach { $0(true, CACurrentMediaTime()) }
-        await until { s.cancelled }
-        precondition(events.last?["reason"] as? String == "limit" && m.calls.count == 4)
+        await until { events.filter { $0["kind"] as? String == "receipt" }.count == 2 }
+        precondition(!s.cancelled && m.calls.count == 4)
+        r.stop("manual")
+        precondition(events.last?["reason"] as? String == "manual")
         precondition(events.allSatisfy { $0["at"] is Double })
         precondition(events.filter { $0["kind"] as? String == "receipt" }.count == 2)
 
@@ -239,8 +280,7 @@ struct RTDecision: Sendable {
         precondition(events.count == count + 1 && events.last?["request_id"] as? Int == 4)
 
         let late = RTSurface(), delayed = RTModel()
-        let cancelled = RTRuntime(surface: late, model: delayed, goal: "test", limit: 2,
-                                  seconds: 5, emit: { events.append($0) }, confirm: { _, _ in true }, waitForFeedback: false)
+        let cancelled = RTRuntime(surface: late, model: delayed, goal: "test", emit: { events.append($0) }, confirm: { _, _ in true }, waitForFeedback: false)
         try await cancelled.start()
         late.frame(RTFrame(seq: 1, scene: 1))
         await until { delayed.answer != nil }
@@ -258,17 +298,15 @@ struct RTDecision: Sendable {
         }
         precondition(events.count == stoppedCount && late.posts == [1])
 
-        for reason in ["takeover", "deadline", "post_failed"] {
+        for reason in ["takeover", "capture_error", "post_failed"] {
             let surface = RTSurface(), model = RTModel()
             var stops = [String]()
-            let loop = RTRuntime(surface: surface, model: model, goal: "test", limit: 3,
-                                 seconds: reason == "deadline" ? 0.1 : 5,
-                                 emit: { if let why = $0["reason"] as? String { stops.append(why) } },
+            let loop = RTRuntime(surface: surface, model: model, goal: "test", emit: { if let why = $0["reason"] as? String { stops.append(why) } },
                                  confirm: { _, _ in true }, waitForFeedback: false)
             try await loop.start()
             surface.frame(RTFrame(seq: 1, scene: 1))
             await until { model.answer != nil }
-            if reason == "takeover" { surface.takeover(reason) }
+            if reason != "post_failed" { surface.takeover(reason) }
             if reason == "post_failed" {
                 model.click()
                 await until { surface.callbacks.count == 1 }
@@ -290,15 +328,14 @@ struct RTDecision: Sendable {
         try await speech()
         try await repeatPoint()
         try await returningTarget()
-        try await unresolvedLimit()
+        try await unresolvedDoesNotEndSession()
         print("RuntimeTests PASS")
     }
 
     static func revertedFeedback() async throws {
         let s = RTSurface(), m = RTModel()
         var events = [[String: Any]]()
-        let loop = RTRuntime(surface: s, model: m, goal: "test", limit: 2, seconds: 8,
-                             emit: { events.append($0) }, confirm: { _, _ in true })
+        let loop = RTRuntime(surface: s, model: m, goal: "test", emit: { events.append($0) }, confirm: { _, _ in true })
         try await loop.start()
         s.frame(RTFrame(seq: 1, scene: 1))
         await until { m.answer != nil }
@@ -320,9 +357,11 @@ struct RTDecision: Sendable {
         precondition(m.calls == [1, 5])
         m.click()
         await until { s.posts == [1, 5] }
-        // No delivery callback for the second action.
-        await until { s.cancelled }
-        precondition(events.last?["reason"] as? String == "receipt_timeout")
+        // An outstanding receipt is not a session deadline.
+        try await Task.sleep(for: .milliseconds(1100))
+        precondition(!s.cancelled)
+        loop.stop("manual")
+        precondition(events.last?["reason"] as? String == "manual")
         precondition(events.last?["feedback_observed"] as? Int == 1)
         precondition(events.last?["feedback_unknown"] as? Int == 1)
         for id in 1...2 {
@@ -338,8 +377,7 @@ struct RTDecision: Sendable {
             let s = RTSurface(), m = RTModel()
             var events = [[String: Any]]()
             var drains = 0
-            let r = RTRuntime(surface: s, model: m, goal: "test", limit: 3, seconds: 8,
-                              emit: { events.append($0) }, confirm: { _, _ in true },
+            let r = RTRuntime(surface: s, model: m, goal: "test", emit: { events.append($0) }, confirm: { _, _ in true },
                               drained: { drains += 1 })
             try await r.start()
             s.frame(RTFrame(seq: 1, scene: 1))
@@ -358,6 +396,11 @@ struct RTDecision: Sendable {
             if mode == "takeover" { s.takeover("takeover") }
             s.callbacks[0](true, down)
             if mode == "late" { s.frame(RTFrame(seq: 3, scene: 2)) }
+            if mode == "timeout" {
+                try await Task.sleep(for: .milliseconds(1100))
+                precondition(!s.cancelled && m.calls.count == 1)
+                r.stop("manual")
+            }
             if mode == "early" || mode == "late" {
                 await until { m.answer != nil }
                 precondition(m.history == [[], [1, 2]] && m.ids == [1, 2] && m.calls == [1, 3])
@@ -368,7 +411,7 @@ struct RTDecision: Sendable {
             await until { s.cancelled }
             precondition(s.posts == [1] && drains == 0 && !m.cancelled)
             if mode == "timeout" {
-                precondition(events.last?["reason"] as? String == "feedback_unknown")
+                precondition(events.last?["reason"] as? String == "manual")
             } else {
                 for (id, seq) in zip(m.ids, m.calls).reversed() {
                     m.network?(seq, ["request_id": Double(id), "total_tokens": 42])
@@ -388,8 +431,7 @@ struct RTDecision: Sendable {
                                         ("tap Report", "click report", false)] {
             let s = RTSurface(), m = RTModel()
             var decided = false
-            let r = RTRuntime(surface: s, model: m, goal: "", limit: 1, seconds: 5,
-                              emit: { if $0["kind"] as? String == "decision" { decided = true } },
+            let r = RTRuntime(surface: s, model: m, goal: "", emit: { if $0["kind"] as? String == "decision" { decided = true } },
                               confirm: { _, _ in true })
             try await r.start()
             s.frame(RTFrame(seq: 1, scene: 1))
@@ -414,8 +456,7 @@ struct RTDecision: Sendable {
     static func nativeBatch() async throws {
         let s = RTSurface(), m = RTModel()
         var events = [[String: Any]](), approvals = 0
-        let r = RTRuntime(surface: s, model: m, goal: "test", limit: 3, seconds: 8,
-                          emit: { events.append($0) }, confirm: { _, _ in approvals += 1; return true })
+        let r = RTRuntime(surface: s, model: m, goal: "test", emit: { events.append($0) }, confirm: { _, _ in approvals += 1; return true })
         try await r.start()
         s.frame(RTFrame(seq: 1, scene: 1))
         await until { m.answer != nil }
@@ -436,7 +477,9 @@ struct RTDecision: Sendable {
         m.tools([input])
         await until { s.posts.count == 3 }
         s.callbacks[2](true, CACurrentMediaTime())
-        await until { s.cancelled }
+        await until { m.prefixes == [2,1] }
+        precondition(!s.cancelled)
+        r.stop("manual")
         precondition(m.prefixes == [2,1] && approvals == 3 && s.native == ["click","click","typeText"])
         precondition(!String(describing: events).contains(input.text))
     }
@@ -449,8 +492,7 @@ struct RTDecision: Sendable {
             func count(_ kind: String) -> Int {
                 events.filter { $0["kind"] as? String == kind }.count
             }
-            let r = RTRuntime(surface: s, model: m, goal: "", limit: 5, seconds: 10,
-                              emit: { events.append($0) }, confirm: { _, _ in
+            let r = RTRuntime(surface: s, model: m, goal: "", emit: { events.append($0) }, confirm: { _, _ in
                 if mode == "confirm" && m.calls.count == 1 {
                     return await withCheckedContinuation { approval = $0 }
                 }
@@ -514,13 +556,15 @@ struct RTDecision: Sendable {
                 precondition(!s.cancelled && count("feedback") == 0)
                 if observed { s.frame(RTFrame(seq: 4, scene: 4)) }
             }
-            await until { s.cancelled }
+            if observed { await until { count("visual_feedback_observed") == 1 } }
+            precondition(!s.cancelled)
+            r.stop("manual")
             precondition(count("visual_feedback_observed") == (observed ? 1 : 0))
             precondition(count("visual_feedback_unknown") == (observed ? 0 : 1))
-            precondition(s.posts.count == 1 && events.last?["reason"] as? String == "done")
+            precondition(s.posts.count == 1 && events.last?["reason"] as? String == "manual")
             precondition(count("authorized") == 1 && count("receipt") == 1 && count("feedback") == (observed ? 1 : 0))
             precondition(count("first_token") == count("decision") && count("request_started") == m.calls.count)
-            let revision = mode == "cancel" || mode == "confirm" ? 7 : 6
+            let revision = mode == "cancel" || mode == "confirm" ? 6 : 5
             for event in events where ["authorized","post","receipt"].contains(event["kind"] as? String ?? "") {
                 precondition(event["intent_version"] as? Int == revision)
             }
@@ -531,8 +575,7 @@ struct RTDecision: Sendable {
     static func returningTarget() async throws {
         let s = RTSurface(), m = RTModel()
         var events = [[String: Any]]()
-        let r = RTRuntime(surface: s, model: m, goal: "test", limit: 2, seconds: 10,
-                          emit: { events.append($0) }, confirm: { _, _ in true }, waitForFeedback: false)
+        let r = RTRuntime(surface: s, model: m, goal: "test", emit: { events.append($0) }, confirm: { _, _ in true }, waitForFeedback: false)
         try await r.start()
         s.frame(RTFrame(seq: 1, scene: 1))
         await until { m.answer != nil }
@@ -556,14 +599,15 @@ struct RTDecision: Sendable {
         m.click(40)
         await until { s.posts == [1,4] }
         s.callbacks[1](true, CACurrentMediaTime())
-        await until { s.cancelled }
+        await until { events.filter { $0["kind"] as? String == "receipt" }.count == 2 }
+        precondition(!s.cancelled)
+        r.stop("manual")
     }
 
-    static func unresolvedLimit() async throws {
+    static func unresolvedDoesNotEndSession() async throws {
         let s = RTSurface(), m = RTModel()
         var reason: String?
-        let r = RTRuntime(surface: s, model: m, goal: "test", limit: 20, seconds: 10,
-                          emit: { if let value = $0["reason"] as? String { reason = value } },
+        let r = RTRuntime(surface: s, model: m, goal: "test", emit: { if let value = $0["reason"] as? String { reason = value } },
                           confirm: { _, _ in true }, waitForFeedback: false)
         try await r.start()
         for i in 0..<9 {
@@ -575,14 +619,14 @@ struct RTDecision: Sendable {
             await until { s.cancelled || s.posts.count == i + 1 }
             if !s.cancelled { s.callbacks[i](true, CACurrentMediaTime()) }
         }
-        precondition(reason == "unresolved_limit" && s.posts.count == 8)
+        precondition(reason == nil && !s.cancelled && s.posts.count == 9)
+        r.stop("manual")
     }
 
     static func repeatPoint() async throws {
         let s = RTSurface(), m = RTModel()
         var events = [[String: Any]]()
-        let r = RTRuntime(surface: s, model: m, goal: "test", limit: 2, seconds: 10,
-                          emit: { events.append($0) }, confirm: { _, _ in true }, waitForFeedback: false)
+        let r = RTRuntime(surface: s, model: m, goal: "test", emit: { events.append($0) }, confirm: { _, _ in true }, waitForFeedback: false)
         try await r.start()
         s.frame(RTFrame(seq: 1, scene: 1))
         await until { m.answer != nil }
@@ -600,6 +644,8 @@ struct RTDecision: Sendable {
         await until { s.posts == [1,3] }
         precondition(events.filter { $0["kind"] as? String == "feedback" }.count == 1)
         s.callbacks[1](true, CACurrentMediaTime())
-        await until { s.cancelled }
+        await until { events.filter { $0["kind"] as? String == "receipt" }.count == 2 }
+        precondition(!s.cancelled)
+        r.stop("manual")
     }
 }

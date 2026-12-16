@@ -24,10 +24,9 @@ import AppKit
     private let profile = NSPopUpButton()
     private let settings = NSTextField(wrappingLabelWithString: " ")
     private let goal = NSTextField()
-    private let continuous = NSButton(checkboxWithTitle: "连续操作（最多 10 次）", target: nil, action: nil)
     private let speechButton = NSButton(title: "语音开始", target: nil, action: nil)
     private var optical: RTOptical?
-    private let consent = NSButton(checkboxWithTitle: "允许向模型上传所选窗口画面，并在该窗口最多操作 1 次", target: nil, action: nil)
+    private let consent = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let info = NSTextField(wrappingLabelWithString: "等待开始")
     private let transcript = NSTextField(wrappingLabelWithString: " ")
     private var targets = [Target]()
@@ -36,11 +35,9 @@ import AppKit
     private var voice: RTVoice?
     private var launch: Task<Void, Never>?
     private var epoch = 0
-    private var approvals = 0
-    private var receipts = Set<Int>()
-    private var feedback = Set<Int>()
+    private var receiptCount = 0
+    private var feedbackCount = 0
     private var spokenFinal = false
-    private var listening: Task<Void, Never>?
 
     private var sessionEnvironment: [String: String] {
         var env = ProcessInfo.processInfo.environment
@@ -66,7 +63,7 @@ import AppKit
     private func updateExpiry(at now: Date = Date()) {
         guard remember.state == .on, let date = knownExpiry else { return }
         leaseInfo.stringValue = date <= now ? "密钥已过期，请重新输入。"
-            : "密钥有效至 " + date.formatted(date: .numeric, time: .standard) + "，复用不续期。"
+            : "密钥有效至 " + date.formatted(date: .numeric, time: .standard) + "，复用不续期，到期停止操作。"
     }
 
     private func trackExpiry(_ date: Date) {
@@ -80,7 +77,7 @@ import AppKit
     @objc private func rememberChanged() {
         key.placeholderString = remember.state == .on ? "API 密钥（留空复用有效密钥）" : "API 密钥（仅本次使用）"
         leaseInfo.stringValue = remember.state == .on
-            ? "开始时保存新密钥。复用不续期，过期后需重新输入。"
+            ? "已保存的密钥复用不续期，授权到期将停止操作。仅本次使用可取消勾选。"
             : "本次不读写钥匙串。已有密钥可用「忘记」删除。"
         updateExpiry()
         changed()
@@ -140,13 +137,15 @@ import AppKit
             guard let n = Int(raw), range.contains(n) else { return "无效" }
             return String(n)
         }
-        let edge = (env["MIMI_RT_EDGE"] ?? "0") == "0" ? "原尺寸" : number("EDGE", 320...1280)
+        let edge = (env["MIMI_RT_EDGE"] ?? "0") == "0" ? "原尺寸" : number("EDGE", 1...Int.max)
+        let fps = env["MIMI_RT_FPS"] == "adaptive" ? "adaptive" :
+            (env["MIMI_RT_FPS"] == nil || env["MIMI_RT_FPS"] == "native" ? "系统" : number("FPS", 1...Int(Int32.max)))
         let policy = value("POLICY", ["full", "focus", "hybrid", "temporal", "adaptive"], "full")
         let format = value("FORMAT", ["png", "jpeg", "webp", "gif"], "png")
         return """
-        本次配置 · FPS \(value("FPS", ["30", "60", "120", "adaptive"])) · 缓冲 \(value("BUFFER", ["copy", "pool"]))
+        本次配置 · FPS \(fps) · 缓冲 \(value("BUFFER", ["copy", "pool", "retain"]))
         \(policy) · \(edge) · \(format) · 质量 \(number("QUALITY", 1...100)) · 预编码 \(value("PREENCODE", ["0", "1"], "1"))
-        Responses · DeepSeek Flash High · 细节 \(value("DETAIL", ["auto", "low", "original"], "auto")) · 8192 tokens · 流式
+        Responses · DeepSeek Flash High · 细节 \(value("DETAIL", ["auto", "low", "original"], "auto")) · 流式
         """
     }
 
@@ -172,17 +171,15 @@ import AppKit
         }
         let row = NSStackView(views: [picker, button("刷新", #selector(refresh))])
         picker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        continuous.target = self
-        continuous.action = #selector(modeChanged)
         speechButton.target = self
         speechButton.action = #selector(startVoice)
         modeChanged()
         let actions = NSStackView(views: [button("开始", #selector(startText)),
             speechButton, button("取消", #selector(cancel))])
         let note = NSTextField(wrappingLabelWithString:
-            "可在所选窗口或整块显示器跨应用移动指针、点击、拖动、滚动、输入文字或按键。\n中文语音由本机 18766 端口识别，定稿后才操作。连续模式持续监听改口，最多 30 秒。\n手动输入即接管，也可点菜单栏 Mimi。恢复需重新授权并开始新会话。")
+            "可在所选窗口或整块显示器跨应用移动指针、点击、拖动、滚动、输入文字或按键。\n中文语音由本机 18766 端口识别，定稿后才操作，持续监听改口。\n操作不设次数或时长上限，直到完成、接管、授权失效或出错。\n手动输入即接管，也可点菜单栏 Mimi。恢复需重新授权并开始新会话。")
         let options = NSStackView(views: [remember, button("忘记", #selector(forget)), profile])
-        let stack = NSStackView(views: [row, key, options, leaseInfo, goal, note, settings, continuous, consent, actions, info, transcript])
+        let stack = NSStackView(views: [row, key, options, leaseInfo, goal, note, settings, consent, actions, info, transcript])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
@@ -234,11 +231,10 @@ import AppKit
     }
 
     @objc private func modeChanged() {
-        let multi = continuous.state == .on
         let index = picker.indexOfSelectedItem - 1
         let desktop = targets.indices.contains(index) && targets[index].displayID != nil
         let scope = desktop ? "整块显示器画面并跨应用操作" : "所选窗口画面并仅在窗口内操作"
-        consent.title = "允许向 DeepSeek 上传" + scope + (multi ? "（30 秒内 10 次）" : "（最多 1 次）")
+        consent.title = "允许向 DeepSeek 上传" + scope + "，持续至任务结束"
         changed()
     }
 
@@ -273,8 +269,6 @@ import AppKit
         epoch += 1
         launch?.cancel()
         launch = nil
-        listening?.cancel()
-        listening = nil
         voice?.stop()
         voice = nil
         let old = product
@@ -282,7 +276,6 @@ import AppKit
         old?.stop(reason)
         optical?.stop()
         optical = nil
-        continuous.state = .off
         modeChanged()
         key.stringValue = ""
         if let item { NSStatusBar.system.removeStatusItem(item) }
@@ -292,8 +285,6 @@ import AppKit
     }
 
     private func begin(_ speech: Bool) {
-        let multi = continuous.state == .on
-        let limit = multi ? 10 : 1
         let index = picker.indexOfSelectedItem - 1
         let text = speech ? "" : goal.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard targets.indices.contains(index), consent.state == .on,
@@ -315,9 +306,8 @@ import AppKit
         let environment = sessionEnvironment
         end("正在切换窗口", "replaced")
         let token = epoch
-        approvals = 0
-        receipts.removeAll()
-        feedback.removeAll()
+        receiptCount = 0
+        feedbackCount = 0
         optical = RTOptical(pid: target.pid, windowID: target.id, displayID: target.displayID)
         spokenFinal = false
         transcript.stringValue = " "
@@ -354,27 +344,36 @@ import AppKit
                     return
                 }
                 let session = RTProduct(pid: target.pid, windowID: target.id, key: secret, goal: text,
-                    limit: limit, seconds: multi ? 30 : 45, optical: false, expiry: expiry, environment: environment,
+                    optical: false, expiry: expiry, environment: environment,
                     toolsEnabled: true, displayID: target.displayID, emit: { [weak self] event in
                         guard let self, self.epoch == token else { return }
                         let kind = event["kind"] as? String
                         if kind != "stopped" { self.optical?.ingest(event) }
                         switch kind {
+                        case "waiting_for_frame":
+                            self.status("等待画面变化或新指令")
+                        case "request_started":
+                            self.status("识别中")
                         case "receipt":
-                            if event["ok"] as? Bool == true, let id = (event["action_id"] ?? event["seq"]) as? Int {
-                                self.receipts.insert(id)
-                            }
-                        case "visual_feedback_observed", "feedback":
-                            if let id = (event["action_id"] ?? event["seq"]) as? Int { self.feedback.insert(id) }
+                            if event["ok"] as? Bool == true { self.receiptCount += 1 }
+                        case "feedback":
+                            // V3 emits this once per action, only after a successful L1.
+                            self.feedbackCount += 1
                         case "stopped":
-                            self.listening?.cancel()
                             self.voice?.stop()
                             self.voice = nil
-                            let count = self.receipts.count
-                            let observed = self.feedback.intersection(self.receipts).count
-                            let message = "L1 已投递 \(count) 次，L3 画面反馈 \(observed) 次，目标是否达成未知。"
-                            // Keep only the receipt-driven renderer alive for its 500 ms pulse.
-                            let linger = count > 0 && ["limit", "done"].contains(event["reason"] as? String ?? "")
+                            let reason = event["reason"] as? String ?? "unknown"
+                            let label: String
+                            switch reason {
+                            case "done": label = "模型报告任务完成"
+                            case "stop": label = "已停止"
+                            case "manual","takeover": label = "已人工接管"
+                            case "lease_expired": label = "密钥授权已过期"
+                            case "target_lost","target_exited": label = "操作目标已失效"
+                            default: label = "操作中断（\(reason)）"
+                            }
+                            let message = "\(label)。已投递 \(self.receiptCount) 次，观察到画面反馈 \(self.feedbackCount) 次。"
+                            let linger = self.receiptCount > 0 && reason == "done"
                             if !linger { self.optical?.stop() }
                             Task { @MainActor in
                                 if linger { try? await Task.sleep(for: .milliseconds(500)) }
@@ -385,10 +384,8 @@ import AppKit
                         default: break
                         }
                     }, confirm: { [weak self] _, _ in
-                        guard let self, self.epoch == token, self.approvals < limit, app?.isActive ?? true,
-                              !speech || self.spokenFinal else { return false }
-                        self.approvals += 1
-                        return true
+                        guard let self, self.epoch == token, app?.isActive ?? true else { return false }
+                        return !speech || self.spokenFinal
                     })
                 self.product = session
                 self.status(speech ? "连接语音" : "识别中")
@@ -396,22 +393,12 @@ import AppKit
                 guard self.epoch == token else { session.stop("stale"); return }
                 guard speech else { return }
                 let mic = RTVoice(port: 18766, language: "zh", update: { [weak self] words, final in
-                    guard let self, self.epoch == token, !self.spokenFinal || multi else { return }
+                    guard let self, self.epoch == token, words.contains(where: { !$0.isWhitespace }) else { return }
                     self.spokenFinal = final
                     let line = (final ? "定稿 " : "临时 ") + words
                     self.transcript.stringValue = line
                     self.status(String(line.prefix(16)))
                     session.intent(words, final: final)
-                    guard final, multi, self.epoch == token else { return }
-                    self.listening = Task { [weak self] in
-                        guard let self, self.epoch == token, !Task.isCancelled else { return }
-                        do { try await self.voice?.start() }
-                        catch {
-                            guard self.epoch == token, !Task.isCancelled else { return }
-                            self.end("语音连接中断", "asr_failed")
-                            self.show()
-                        }
-                    }
                 }, failed: { [weak self] in
                     guard let self, self.epoch == token else { return }
                     self.end("语音识别失败，请检查本机服务和麦克风权限。", "asr_failed")
@@ -465,9 +452,8 @@ import AppKit
         c.begin(false)
         precondition(c.info.stringValue.contains("勾选授权") && c.launch == nil)
         c.consent.state = .on
-        c.continuous.state = .on
         c.modeChanged()
-        precondition(c.speechButton.isEnabled && c.consent.state == .off && c.consent.title.contains("10 次"))
+        precondition(c.speechButton.isEnabled && c.consent.state == .off && c.consent.title.contains("持续至任务结束"))
         for size in [NSSize(width: 1024, height: 768), NSSize(width: 300, height: 200)] {
             c.fit(size)
             precondition(!c.panel.isVisible && c.panel.frame.width <= size.width && c.panel.frame.height <= size.height)

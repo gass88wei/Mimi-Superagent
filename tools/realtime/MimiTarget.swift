@@ -238,5 +238,4 @@ if CommandLine.arguments.count > 2 && screen.frame.maxX >= rect.maxX + 688 {
 }
 app.activate(ignoringOtherApps: true)
 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { board.setup() }
-DispatchQueue.main.asyncAfter(deadline: .now() + 165) { board.finish("expired") }
 app.run()

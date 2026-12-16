@@ -23,8 +23,8 @@ struct RTSessionExpiry {
     private let runtime: RTRuntime
     private let expiry: RTSessionExpiry?
 
-    init(pid: Int32, windowID: UInt32, key: String, goal: String, limit: Int,
-         seconds: Double, optical: Bool, expiry: RTSessionExpiry? = nil,
+    init(pid: Int32, windowID: UInt32, key: String, goal: String,
+         optical: Bool, expiry: RTSessionExpiry? = nil,
          environment: [String: String] = ProcessInfo.processInfo.environment,
          toolsEnabled: Bool, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false,
          gridOnly: Bool = false,
@@ -33,11 +33,10 @@ struct RTSessionExpiry {
          drained: @escaping () -> Void = {}) {
         self.expiry = expiry
         let observer = optical ? RTOptical(pid: pid, windowID: windowID, displayID: displayID) : nil
-        runtime = RTRuntime(surface: RTSurface(pid: pid, windowID: windowID, displayID: displayID, onDemand: onDemand),
+        runtime = RTRuntime(surface: RTSurface(pid: pid, windowID: windowID, displayID: displayID, onDemand: onDemand, gridOnly: gridOnly),
                             model: RTModel(key: key, environment: environment, toolsEnabled: toolsEnabled,
                                            onDemand: onDemand, desktop: displayID != nil, gridOnly: gridOnly),
-                            goal: goal, limit: limit,
-                            seconds: min(seconds, expiry?.remaining() ?? seconds), emit: { event in
+                            goal: goal, emit: { event in
             observer?.ingest(event)
             if event["kind"] as? String == "stopped" { observer?.stop() }
             emit(event)
@@ -73,7 +72,7 @@ struct RTSessionExpiry {
     private static func write(_ event: [String: Any]) {
         let fields = event.merging(["at": CACurrentMediaTime()]) { original, _ in original }
         if fields["kind"] as? String == "stopped" {
-            exitStatus = fields["reason"] as? String == "capture_failed" ? 1 : 0
+            exitStatus = ["done", "stop", "target_exited"].contains(fields["reason"] as? String ?? "") ? 0 : 1
         }
         output.async {
             guard var data = try? JSONSerialization.data(withJSONObject: fields) else { exit(1) }
@@ -105,7 +104,7 @@ struct RTSessionExpiry {
             switch name {
             case "--realtime-native", "--key-stdin", "--key-lease", "--benchmark-grid", "--native-tools", "--on-demand":
                 guard flags.insert(name).inserted else { exit(2) }
-            case "--pid", "--window", "--seconds", "--limit":
+            case "--pid", "--window":
                 guard values[name] == nil, let value = args.popFirst() else { exit(2) }
                 values[name] = value
             default: exit(2)
@@ -116,9 +115,6 @@ struct RTSessionExpiry {
               flags.contains("--key-stdin") != flags.contains("--key-lease"),
               let pid = Int32(values["--pid"] ?? ""), pid > 0,
               let id = UInt32(values["--window"] ?? ""), id > 0,
-              let seconds = Double(values["--seconds"] ?? ""), seconds > 0,
-              seconds * 1e9 < Double(UInt64.max),
-              let limit = Int(values["--limit"] ?? ""), limit > 0,
               let target = NSRunningApplication(processIdentifier: pid),
               target.executableURL?.lastPathComponent == "MimiTarget", matches(pid, id)
         else { exit(2) }
@@ -139,9 +135,9 @@ struct RTSessionExpiry {
 
         let product = RTProduct(pid: pid, windowID: id, key: key,
             goal: flags.contains("--native-tools")
-                ? "Click the center of the single bright blue square in the 16x16 grid. Immediately repeat for each new blue square for 60 seconds. Only use mouse clicks inside that grid. No code or shortcuts. Stop when the grid has no blue square."
+                ? "Click the center of the bright blue square in the 16x16 grid whenever it changes position. Use only mouse clicks inside the grid. The host handles timing."
                 : "Click the center of the single bright blue square on this 16 by 16 grid. Output a click in image pixel coordinates.",
-            limit: limit, seconds: seconds, optical: false, expiry: expiry,
+            optical: false, expiry: expiry,
             toolsEnabled: flags.contains("--native-tools"), onDemand: flags.contains("--on-demand"),
             gridOnly: true, emit: write,
             confirm: { _, _ in !target.isTerminated }, drained: {
