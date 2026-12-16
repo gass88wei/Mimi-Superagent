@@ -192,20 +192,26 @@ async def recognize(ws, decode, pool):
 
     async def send_results():
         nonlocal seq
+        decoded_size = -1
+        text = ""
         while True:
             await ready.wait()
             ready.clear()
-            last = final
             n = audio.size
             before = time.monotonic()
             # Collapse backlog to the newest prefix. Never overlap mutable decoder hooks.
-            wave = audio.wave[:n].copy()
-            text = ""
-            if n >= 1600 and np.max(np.abs(wave)) > 1e-5:
-                text = await asyncio.get_running_loop().run_in_executor(
-                    pool, decode, wave, language
-                )
-            if not last and final:
+            # Append-only waveform, fixed language and decoder per turn. Check
+            # the post-flush sample count, including end received during decode.
+            if n != decoded_size:
+                wave = audio.wave[:n].copy()
+                text = ""
+                if n >= 1600 and np.max(np.abs(wave)) > 1e-5:
+                    text = await asyncio.get_running_loop().run_in_executor(
+                        pool, decode, wave, language
+                    )
+                decoded_size = n
+            last = final
+            if last and n != audio.size:
                 continue
             seq += 1
             await ws.send_json(

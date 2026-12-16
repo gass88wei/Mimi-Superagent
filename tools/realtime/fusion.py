@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import tomllib
 from pathlib import Path
 
@@ -89,6 +90,18 @@ class Utterance:
             ids = self.decoder.push(logits)
             self.text = self.tokenizer.decode(ids, skip_special_tokens=True).strip()
         return self.text
+
+
+_CLICK_SCRIPT = str.maketrans("點擊藍紅綠黃圓", "点击蓝红绿黄圆")
+_SINGLE_CLICK = re.compile(r"点击([蓝红绿黄])色(圆点?|方块)")
+
+
+def click_intent(text):
+    """Only complete, unmodified single-target clicks can warm a decision."""
+    match = _SINGLE_CLICK.fullmatch(text.strip().translate(_CLICK_SCRIPT))
+    if match:
+        return match[1], match[2].removesuffix("点")
+    return None
 
 
 def stop_requested(text):

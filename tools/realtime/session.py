@@ -6,7 +6,7 @@ from functools import partial
 from uuid import uuid4
 
 from .benchmark import Trace
-from .fusion import stop_requested
+from .fusion import click_intent, stop_requested
 from .remote_asr import RemoteTurn
 
 
@@ -113,7 +113,17 @@ class Session:
         if final:
             self.voice_trace.mark("final")
         if text != self.transcript or final:
-            if text != self.transcript:
+            intent = click_intent(text)
+            reuse = (
+                final
+                and len(text) <= 1500
+                and intent is not None
+                and intent == click_intent(self.transcript)
+                and self.task is not None
+                and not self.task.done()
+                and not self.ready.is_set()
+            )
+            if not reuse:
                 self.invalidate()
             rev = self.revision
             await self.send("transcript", {"text": text, "final": final})
@@ -129,15 +139,12 @@ class Session:
                 return
             if final:
                 self.speech = None
-            # A partial can warm a request, never commit an input. Reuse only an exact match.
-            if text != self.transcript:
-                self.transcript = text
+            self.transcript = text
+            if reuse and not self.task.done():
+                self.goal = text.strip()
+                self.ready.set()
+            elif text and (final or intent is not None):
                 self.submit(text, speculative=not final)
-            elif final and text:
-                if self.task is None or self.task.done():
-                    self.submit(text)
-                else:
-                    self.ready.set()
             if final and not text:
                 await self.send("status", "未听清指令")
             if final:
@@ -163,16 +170,20 @@ class Session:
 
     async def run(self, rev, speculative):
         try:
-            if speculative:
-                await asyncio.sleep(0.18)
             for step in range(6):
                 trace = Trace()
                 frame = await self.observe()
+                if rev != self.revision:
+                    return
                 trace.mark("request")
                 await self.send("status", "识别画面")
+                if rev != self.revision:
+                    return
+                provisional = speculative and not self.ready.is_set()
+                requested = self.goal
                 async with asyncio.timeout(25):
                     action = await self.model.decide(
-                        self.goal, frame, self.history, trace.mark
+                        requested, frame, self.history, trace.mark
                     )
                 trace.mark("parsed")
                 if rev != self.revision:
@@ -180,6 +191,13 @@ class Session:
                 await self.ready.wait()
                 if rev != self.revision or self.paused:
                     return
+                if provisional and (
+                    action["op"] != "click"
+                    or click_intent(requested) is None
+                    or click_intent(requested) != click_intent(self.goal)
+                ):
+                    # Discard even an exact transcript match for a non-click.
+                    continue
                 if action["op"] in ("done", "stop"):
                     await self.send(
                         "status",

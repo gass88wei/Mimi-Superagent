@@ -1,0 +1,275 @@
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+from .native_trials import clean, metrics, observe, process_metrics, run_trials
+
+BOARD = [
+    {"kind": "ready", "at": 0, "pid": 33, "window": 44},
+    {"kind": "visible", "turn": 0, "shown": 1, "at": 1},
+    {"kind": "down", "turn": 0, "correct": True, "at": 2},
+    {"kind": "visible", "turn": 1, "shown": 3, "at": 3},
+    {"kind": "down", "turn": 1, "shown": 3, "down": 4, "correct": True, "at": 4},
+    {"kind": "visible", "turn": 2, "shown": 5, "at": 5},
+    {"kind": "down", "turn": 2, "correct": False, "at": 6},
+    {"kind": "complete", "deadline": 63, "hits": 1, "misses": 1, "at": 63},
+]
+ROWS = [
+    {"kind": "frame", "seq": 7, "shown": 3, "received": 3.1, "at": 3.1},
+    {"kind": "decision", "seq": 7, "request": 3.2, "parsed": 3.5, "at": 3.6},
+    {"kind": "post", "seq": 7, "at": 3.7},
+    {"kind": "frame", "seq": 9, "shown": 5, "received": 5.1, "at": 5.1},
+    {"kind": "decision", "seq": 9, "request": 5.2, "at": 5.5},
+    {"kind": "post", "seq": 9, "at": 5.6},
+    {"kind": "receipt", "seq": 9, "ok": True, "down": 5.7, "at": 5.8},
+    {"kind": "receipt", "seq": 7, "ok": True, "down": 3.8, "at": 6},
+]
+
+
+class Trials(unittest.IsolatedAsyncioTestCase):
+    def test_lifecycle(self):
+        extra = [
+            {
+                "kind": k,
+                "at": 4,
+                "seq": 7,
+                "state_version": 1,
+                "intent_version": 2,
+                "frame_seq": 8,
+                "provisional": True,
+                "duplicate": False,
+                "target_changed": True,
+                "width": 64,
+                "height": 32,
+                "body": "private",
+                "target": 3,
+                "server_created": 123,
+                "model_mismatch": 0,
+            }
+            for k in [
+                "request_started",
+                "authorized",
+                "feedback",
+                "visual_feedback_observed",
+                "visual_feedback_unknown",
+                "stale",
+                "first_token",
+                "intent",
+            ]
+        ]
+        safe = [clean(r) for r in extra]
+        for source, row in zip(extra, safe):
+            self.assertEqual(
+                row, {k: v for k, v in source.items() if k not in ("body", "target")}
+            )
+        rows = (
+            ROWS
+            + safe * 2
+            + [
+                clean({"kind": "cancellation", "at": 5, "intent_version": 2}),
+                {"kind": "request_started", "seq": 10, "at": 5},
+                clean(
+                    {
+                        "kind": "network",
+                        "seq": 10,
+                        "at": 6,
+                        "request_bytes": 0,
+                        "response_bytes": -1,
+                        "prompt_cache_hit_tokens": 0,
+                        "prompt_cache_miss_tokens": 42,
+                        "image_bytes": 123,
+                        "encoded_bytes": None,
+                    }
+                ),
+                {"kind": "post", "seq": 11, "at": 7},
+            ]
+        )
+        result = metrics(BOARD, rows)
+        self.assertEqual(result["unique_requests"], 3)
+        self.assertEqual(result["unique_starts"], 2)
+        for k in ("stale", "cancelled", "missing_receipts"):
+            self.assertEqual(result[k], 1)
+        self.assertEqual(result["stale_reject_rate"], 1 / 3)
+        conn = result["connection"]
+        self.assertEqual(conn["request_bytes"]["coverage"], 1 / 3)
+        self.assertEqual(conn["request_bytes"]["total"], 0)
+        self.assertIsNone(conn["response_bytes"]["total"])
+        for name, total in (
+            ("prompt_cache_hit_tokens", 0),
+            ("prompt_cache_miss_tokens", 42),
+            ("image_bytes", 123),
+        ):
+            self.assertEqual(conn[name]["total"], total)
+            self.assertEqual(conn[name]["coverage"], 1 / 3)
+        self.assertIsNone(conn["encoded_bytes"]["total"])
+        minimal = {"kind": "network", "seq": 1, "at": 2}
+        self.assertEqual(clean(minimal), minimal)
+        flags = {
+            "kind": "feedback",
+            "at": 3,
+            "visual_feedback_observed": False,
+            "visual_feedback_unknown": True,
+        }
+        self.assertEqual(clean(flags), flags)
+
+    async def test_observer(self):
+        proc = Mock(pid=72, returncode=None)
+
+        def sample(pid):
+            self.assertEqual(pid, 72)
+            proc.returncode = 0
+            return 10, 200
+
+        rows = []
+        with (
+            patch(observe.__module__ + ".task_reader", return_value=sample),
+            patch("asyncio.sleep", side_effect=[None]),
+        ):
+            await observe(proc, rows)
+        self.assertEqual(rows[0][1:], (10, 200))
+        result = process_metrics(
+            [(2, 0, 900), (3, 0, 10), (5, 3000000000, 20), (64, 4000000000, 999)], 63
+        )
+        self.assertEqual(result["cpu_percent"], 150)
+        self.assertEqual(result["peak_rss_bytes"], 20)
+        self.assertIsNone(process_metrics([], 63)["peak_rss_bytes"])
+        self.assertIsNone(process_metrics([(4, 0, 1)], 63)["cpu_percent"])
+
+    def test_alignment(self):
+        result = metrics(BOARD, ROWS + [ROWS[1]])
+        self.assertEqual(result["unique_requests"], 2)
+        self.assertEqual(result["accuracy"], 0.5)
+        self.assertEqual(result["accuracy_including_unfinished"], 1 / 3)
+        self.assertEqual(result["receipt_overlap"], 1)
+        self.assertAlmostEqual(result["segments_ms"]["post_to_down"]["mean"], 100)
+        self.assertEqual(metrics(BOARD, ROWS[:-1])["missing_receipts"], 1)
+        with self.assertRaises(ValueError):
+            metrics(BOARD[:-1], ROWS)
+
+    def test_network_and_hit(self):
+        board = [dict(r) for r in BOARD]
+        board[4].update(x=20.5, y=30.5, input=3.79)
+        rows = [dict(r) for r in ROWS]
+        rows[1].update(upload_end=3.3, headers=3.45, model_ms=300)
+        rows[2].update(x=20, y=30)
+        rows += [
+            {"kind": "decision", "seq": 1, "request": 2, "at": 2.5, "model_ms": 500},
+            {
+                "kind": "network",
+                "seq": 1,
+                "at": 4,
+                "connection_reused": 0,
+                "dns_ms": 80,
+            },
+            {"kind": "frame", "seq": 10, "shown": 3.3, "received": 3.4, "at": 3.4},
+            {
+                "kind": "network",
+                "seq": 7,
+                "at": 6,
+                "connection_reused": 1,
+                "proxy": 0,
+                "request_send_ms": 4,
+                "response_bytes": 300,
+                "body": "private",
+                "clipboard": "private",
+            },
+        ]
+        safe = [clean(r) for r in rows]
+        self.assertNotIn("private", json.dumps(safe))
+        result = metrics(board, safe)
+        conn = result["connection"]
+        self.assertEqual(conn["connection_reused"], {"observed": 1, "count": 1})
+        self.assertEqual(conn["proxy"], {"observed": 1, "count": 0})
+        self.assertEqual(conn["dns_ms"], {"n": 0, "mean": None})
+        self.assertEqual(result["segments_ms"]["model"]["mean"], 300)
+        self.assertEqual(result["frames_during_decision"], 1)
+        self.assertEqual(result["frames_during_pending_receipt"], 1)
+        hit = result["per_hit"][0]
+        self.assertEqual(hit["seq"], 7)
+        parts = hit["segments_ms"]
+        self.assertEqual(parts["body_upload"], 4)
+        self.assertAlmostEqual(parts["upload_end_to_headers"], 150)
+        self.assertAlmostEqual(parts["down_to_board_down"], 200)
+        self.assertIsNone(parts["headers_to_first_token"])
+        duplicate = [dict(r, seq=8) for r in safe if r["seq"] == 7]
+        self.assertIsNone(metrics(board, safe + duplicate)["per_hit"][0]["seq"])
+        rows[2]["x"] = 40
+        self.assertIsNone(metrics(board, rows)["per_hit"][0]["seq"])
+
+    def test_stop(self):
+        for reason in ("monitor_lost", "model_failed", "post_failed", "capture_error"):
+            self.assertEqual(
+                clean({"kind": "stopped", "at": 0, "reason": reason})["reason"], reason
+            )
+        self.assertEqual(
+            clean({"kind": "stopped", "at": 0, "reason": "private"})["reason"],
+            "redacted",
+        )
+
+    async def test_board_failure(self):
+        stream = asyncio.StreamReader()
+        stream.feed_data(b'{"kind":"capture_error","at":1,"body":"private"}\n')
+        proc = Mock(stdout=stream, returncode=1, wait=AsyncMock())
+        exe = Path(sys.executable)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("asyncio.create_subprocess_exec", return_value=proc),
+        ):
+            result = await run_trials("placeholder", exe, exe, Path(tmp), [1])
+            self.assertEqual(result[0]["error"], "board capture_error")
+
+    async def simulate(self, failure):
+        key = "test-only-placeholder"
+
+        def process(rows):
+            proc = Mock(
+                pid=33,
+                returncode=None,
+                stdout=asyncio.StreamReader(),
+                wait=AsyncMock(),
+                stdin=Mock(drain=AsyncMock()),
+            )
+            for row in rows:
+                proc.stdout.feed_data(json.dumps(row).encode() + b"\n")
+            proc.terminate.side_effect = proc.stdout.feed_eof
+            return proc
+
+        board = process(BOARD)
+        mimi = process([dict(row, extra=key) for row in ROWS])
+        mimi.pid = 72
+        if failure:
+            mimi.stdout.feed_data(b"invalid\n")
+        exe = Path(sys.executable)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, DEEPSEEK_API_KEY=key),
+            patch(
+                "asyncio.create_subprocess_exec", side_effect=[board, mimi]
+            ) as launch,
+        ):
+            with patch(observe.__module__ + ".task_reader", return_value=None):
+                results = await run_trials(
+                    key, exe, exe, Path(tmp), [1, 2] if failure else [1]
+                )
+            self.assertEqual(results[0]["status"], "FAIL" if failure else "PASS")
+            self.assertEqual(launch.call_count, 2)
+            self.assertEqual(launch.call_args_list[0].args, (str(exe), "1"))
+            for call in launch.call_args_list:
+                self.assertNotIn("DEEPSEEK_API_KEY", call.kwargs["env"])
+                self.assertNotIn(key, call.args)
+            mimi.stdin.write.assert_called_once_with((key + "\n").encode())
+            for proc in (board, mimi):
+                proc.terminate.assert_called_once()
+            for path in Path(tmp).glob("round-1/*"):
+                self.assertNotIn(key, path.read_text())
+
+    async def test_round(self):
+        await self.simulate(False)
+
+    async def test_invalid_no_retry(self):
+        await self.simulate(True)
