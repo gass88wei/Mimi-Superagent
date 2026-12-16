@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mimi 与 Skydive · 视觉点击实测</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b101b;color:#edf2fe;font:15px/1.55 system-ui,-apple-system,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1100px;width:min(96vw,calc(200vh - 510px));min-width:min(95vw,620px);margin:0 auto;padding:20px 12px}
+header,footer,.line,.controls{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+h1{font-size:clamp(18px,2.3vw,25px);margin:0;font-weight:600;letter-spacing:.02em}
+small,p,footer{color:#aab7cd;font-size:13px}p{margin:10px 0}
+.items{display:grid;grid-template-columns:1fr 1fr;gap:clamp(12px,3vw,32px);margin-top:18px}
+canvas{display:block;width:100%;aspect-ratio:1;border:1px solid #3d506a;border-radius:5px;margin:10px 0}
+h2{font-size:19px;margin:0;font-weight:550}.m{color:#9ec9ff}.s{color:#84dec3}
+strong{font-weight:580;font-size:19px;color:#f5f9ff}output{font-size:14px}
+.controls{border-top:1px solid #283247;margin-top:16px;padding:15px 0}
+button,select{background:#202c42;color:#e2edff;font:inherit;border:0;border-radius:8px;padding:8px 13px;cursor:pointer}
+#toggle{background:#b5d5ff;color:#0b192d;min-width:78px}input[type=range]{flex:1;min-width:90px;accent-color:#87bcff;cursor:ew-resize}
+label{cursor:pointer}a{color:inherit}details{color:#adbbd3;margin-top:12px;font-size:13px}summary{cursor:pointer}
+@media(max-width:700px){main{width:100%;padding:14px}.items{gap:10px}h2,strong{font-size:16px}.line{gap:1px}small, output{font-size:12px}.controls{gap:7px}}
+</style>
+<main>
+<header><h1>从看见方块，到点击命中</h1><small>同一台 Mac 　·　 16 × 16 　·　 各 60 秒</small></header>
+<div class="items">
+<section><div class="line"><h2 class="m">Mimi</h2><output id="mc"></output></div><canvas width="640" height="640" id="m"></canvas><div class="line"><small>全程均值 <strong>1,660 ms</strong></small><output id="mt"></output></div></section>
+<section><div class="line"><h2 class="s">Skydive</h2><output id="sc"></output></div><canvas width="640" height="640" id="s"></canvas><div class="line"><small>全程均值 <strong>849 ms</strong></small><output id="st"></output></div></section>
+</div>
+<div class="controls">
+<button id="toggle">暂停</button><button id="restart">重播</button>
+<input id="seek" type="range" aria-label="回放位置" min="0" step="1" max="60000" value="0">
+<output id="clock"></output><select id="speed" aria-label="速度"><option value=".25">0.25×</option><option value=".5">0.5×</option><option selected value="1">1×</option><option value="2">2×</option></select>
+</div>
+<footer><label><input id="trail" type="checkbox" checked> 显示 Mimi 光尾</label><span>蓝色为目标，右侧绿点为上一次命中的位置</span></footer>
+<p>按两轮实测时间戳同步回放。Mimi 的光尾连接相邻的真实点击落点，不能代表鼠标经过的实际路径。计时从换靶首帧到靶窗收到按下事件。最后未命中的一格不计入均值。</p>
+<details><summary>测试方法与分段耗时</summary>
+<p>各预热一次，按相同的随机序列换靶。共命中的前 35 格，Mimi 平均 1,660 ms，Skydive 平均 881 ms。两者都未记录到靶格内误点。Mimi 使用 DeepSeek 官方 API 与 CUA Driver 的单窗口测试适配，Skydive 使用当前设置。两者共享计时方法和靶格，观测与执行链路各自独立。</p>
+<p>Mimi 全程每次平均等待前次点击返回 299 ms，截取并准备画面 156 ms，模型调用 841 ms，复核画面 142 ms，发起点击至窗口收到 223 ms。分段数值单独四舍五入。</p></details>
+</main>
+<script type="module">
+/*__RENDERER__*/
+const rows=/*__EVENTS__*/[];
+const $=id=>document.getElementById(id);
+let t=0,playing=true,prev=performance.now();
+const painter=createSweep05Renderer(4),layer=document.createElement('canvas');layer.width=layer.height=640;
+const ink=layer.getContext('2d'),buf=ink.createImageData(640,640);
+const grid=document.createElement('canvas');grid.width=grid.height=640;
+const g=grid.getContext('2d');g.fillStyle='#151f30';g.fillRect(0,0,640,640);g.fillStyle='#455670';
+for(let i=0;i<640;i+=40){g.fillRect(i,0,1,640);g.fillRect(0,i,640,1)}
+function screen(id,actor){
+ const ctx=$(id).getContext('2d'),list=rows.filter(r=>r.actor===actor);
+ return ()=>{
+ const completed=list.filter(r=>r.down_ms!==null && r.down_ms<=t);
+ const hit=completed.at(-1),last=completed.at(-2)||hit,target=list[completed.length];
+ ctx.drawImage(grid,0,0);
+ if(target && t>=target.present_ms && t<60000){
+   ctx.fillStyle='#529ef9';ctx.fillRect((target.column-1)*40,(target.row-1)*40,40,40)
+ }
+ if(hit){
+   const x=hit.x_pt,y=hit.y_pt,age=t-hit.down_ms;
+   if(id==='m' && $('trail').checked){
+     const dx=x-last.x_pt,dy=y-last.y_pt,span=Math.hypot(dx,dy);
+     const k=span?Math.min(2.1,span/60)*Math.sqrt(Math.max(0,1-age/210))/span:0;
+     geometryFromSamples([x,y],[dx*k,dy*k],[0,0],[x,y,last.x_pt,last.y_pt],2,painter.geometry,painter.arc);
+     const roi=renderSweep05ToImageData(painter,buf,640,640,1,'blue',1-(age<170 ? .18*Math.sin(Math.PI*age/170)**2:0));
+     ink.clearRect(0,0,640,640);ink.putImageData(buf,roi.x,roi.y,0,0,roi.width,roi.height);
+     ctx.drawImage(layer,0,0)
+   }else{
+     ctx.fillStyle=id==='s'?'#84dec3':'#eef6ff';ctx.beginPath();ctx.arc(x,y,5,0,2*Math.PI);ctx.fill();
+   }
+ }
+ $(id+'c').textContent='命中 '+completed.length+' / '+(list.length-1);
+ $(id+'t').textContent=hit?'上次 '+Math.round(hit.reaction_ms)+' ms':'等待首次命中'
+ }
+}
+const drawM=screen('m','Mimi'),drawS=screen('s','Skydive');
+function draw(){drawM();drawS();$('seek').value=t;$('clock').textContent=(t/1000).toFixed(2)+' / 60 s';$('toggle').textContent=playing?'暂停':'播放'}
+function animate(now){if(playing){t=Math.min(60000,t+(now-prev)*Number($('speed').value));if(t===60000)playing=false;draw()}prev=now;requestAnimationFrame(animate)}
+$('toggle').onclick=()=>{if(t>=60000)t=0;playing=!playing;draw()};
+$('restart').onclick=()=>{t=0;playing=true;draw()};
+$('seek').oninput=e=>{t=Number(e.target.value);draw()};
+$('trail').onchange=draw;
+draw();requestAnimationFrame(animate)
+</script>
+</html>
