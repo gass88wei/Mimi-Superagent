@@ -243,7 +243,11 @@ struct RTActionStream {
                         ended = true
                         return ("tools",0,0)
                     case "response.reasoning_text.delta", "response.function_call_arguments.delta", "response.output_text.delta":
-                        if firstToken == nil { firstToken = CACurrentMediaTime() }
+                        let stamp = CACurrentMediaTime()
+                        if firstToken == nil { firstToken = stamp }
+                        let field = kind == "response.reasoning_text.delta" ? "reasoning_start" :
+                            kind == "response.function_call_arguments.delta" ? "arguments_start" : "text_start"
+                        if diagnostics[field] == nil { diagnostics[field] = stamp }
                     case "response.created", "response.in_progress", "response.queued", "response.output_item.added",
                          "response.content_part.added", "response.content_part.done", "response.output_text.done",
                          "response.reasoning_text.done", "response.function_call_arguments.done": break
@@ -565,6 +569,8 @@ final class RTModel: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
+    enum Effort: String, CaseIterable { case high, low, none }
+    private let effort: Effort
     let high, onDemand: Bool
     private let desktop, workspace: Bool
     let gridOnly: Bool
@@ -619,7 +625,9 @@ final class RTModel: @unchecked Sendable {
 
     init(key: String, environment: [String:String] = ProcessInfo.processInfo.environment,
          configuration: URLSessionConfiguration = .ephemeral, toolsEnabled: Bool = false,
-         legacyChat: Bool = false, onDemand: Bool = false, desktop: Bool = false, gridOnly: Bool = false, workspace: Bool = false) {
+         legacyChat: Bool = false, onDemand: Bool = false, desktop: Bool = false, gridOnly: Bool = false, workspace: Bool = false,
+         effort: Effort = .high) {
+        self.effort = effort
         self.gridOnly = gridOnly
         self.toolsEnabled = toolsEnabled
         high = toolsEnabled && !legacyChat
@@ -924,7 +932,7 @@ final class RTModel: @unchecked Sendable {
         } else {
             input.append(["role":"user","content":parts])
         }
-        let body: [String:Any] = ["model":requestedModel, "stream":true, "reasoning":["effort":"high"],
+        let body: [String:Any] = ["model":requestedModel, "stream":true, "reasoning":["effort":effort.rawValue],
             "input":input, "tool_choice":"required",
             "tools":gridOnly ? tools.filter { ["click","done"].contains($0["name"] as? String ?? "") } : tools,
             "instructions":prompt]

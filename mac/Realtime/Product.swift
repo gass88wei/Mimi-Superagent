@@ -28,6 +28,7 @@ struct RTSessionExpiry {
          environment: [String: String] = ProcessInfo.processInfo.environment,
          toolsEnabled: Bool, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false,
          gridOnly: Bool = false, grounding: Bool = false, workspace: [UInt32:Int32] = [:],
+         effort: RTModel.Effort = .high,
          emit: @escaping ([String: Any]) -> Void,
          confirm: @escaping (Int, Int) async -> Bool,
          drained: @escaping () -> Void = {}) {
@@ -35,7 +36,7 @@ struct RTSessionExpiry {
         let observer = optical ? RTOptical(pid: pid, windowID: windowID, displayID: displayID) : nil
         runtime = RTRuntime(surface: RTSurface(pid: pid, windowID: windowID, displayID: displayID, onDemand: onDemand, gridOnly: gridOnly, grounding: grounding, workspace: workspace),
                             model: RTModel(key: key, environment: environment, toolsEnabled: toolsEnabled,
-                                           onDemand: onDemand, desktop: displayID != nil, gridOnly: gridOnly, workspace: !workspace.isEmpty),
+                                           onDemand: onDemand, desktop: displayID != nil, gridOnly: gridOnly, workspace: !workspace.isEmpty, effort: effort),
                             goal: goal, emit: { event in
             observer?.ingest(event)
             if event["kind"] as? String == "stopped" { observer?.stop() }
@@ -104,13 +105,15 @@ struct RTSessionExpiry {
             switch name {
             case "--grounding", "--realtime-native", "--key-stdin", "--key-lease", "--benchmark-grid", "--native-tools", "--on-demand":
                 guard flags.insert(name).inserted else { exit(2) }
-            case "--pid", "--window":
+            case "--pid", "--window", "--effort":
                 guard values[name] == nil, let value = args.popFirst() else { exit(2) }
                 values[name] = value
             default: exit(2)
             }
         }
-        guard !flags.contains("--on-demand") || flags.contains("--native-tools"),
+        guard let effort = RTModel.Effort(rawValue: values["--effort"] ?? "high"),
+              values["--effort"] == nil || flags.contains("--native-tools"),
+              !flags.contains("--on-demand") || flags.contains("--native-tools"),
               flags.contains("--realtime-native"), flags.contains("--benchmark-grid"),
               flags.contains("--key-stdin") != flags.contains("--key-lease"),
               let pid = Int32(values["--pid"] ?? ""), pid > 0,
@@ -143,7 +146,7 @@ struct RTSessionExpiry {
                 : "Click the center of the single bright blue square on this 16 by 16 grid. Output a click in image pixel coordinates.",
             optical: false, expiry: expiry,
             toolsEnabled: flags.contains("--native-tools"), onDemand: flags.contains("--on-demand"),
-            gridOnly: true, grounding: grounding, emit: write,
+            gridOnly: true, grounding: grounding, effort: effort, emit: write,
             confirm: { _, _ in !target.isTerminated }, drained: {
                 // Queue exit behind every event, including metrics delivered after stopped.
                 let status = exitStatus

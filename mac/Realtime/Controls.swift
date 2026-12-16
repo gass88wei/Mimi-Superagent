@@ -23,6 +23,8 @@ import AppKit
     private let remember = NSButton(checkboxWithTitle: "钥匙串记住 2 小时", target: nil, action: nil)
     private let leaseInfo = NSTextField(wrappingLabelWithString: " ")
     private let profile = NSPopUpButton()
+    private let reasoning = NSPopUpButton()
+    private var effort: RTModel.Effort { RTModel.Effort.allCases[reasoning.indexOfSelectedItem] }
     private let settings = NSTextField(wrappingLabelWithString: " ")
     private let goal = NSTextField()
     private let speechButton = NSButton(title: "语音开始", target: nil, action: nil)
@@ -55,7 +57,7 @@ import AppKit
     }
 
     @objc private func profileChanged() {
-        settings.stringValue = Self.settingsSummary(sessionEnvironment)
+        settings.stringValue = Self.settingsSummary(sessionEnvironment, effort:effort)
         changed()
     }
 
@@ -128,7 +130,7 @@ import AppKit
         }
     }
 
-    private static func settingsSummary(_ env: [String: String]) -> String {
+    private static func settingsSummary(_ env: [String: String], effort: RTModel.Effort) -> String {
         func value(_ name: String, _ choices: [String], _ fallback: String = "默认") -> String {
             guard let raw = env["MIMI_RT_" + name] else { return fallback }
             return choices.contains(raw) ? raw : "无效"
@@ -146,7 +148,7 @@ import AppKit
         return """
         本次配置 · FPS \(fps) · 缓冲 \(value("BUFFER", ["copy", "pool", "retain"]))
         \(policy) · \(edge) · \(format) · 质量 \(number("QUALITY", 1...100)) · 预编码 \(value("PREENCODE", ["0", "1"], "1"))
-        Responses · DeepSeek Flash High · 细节 \(value("DETAIL", ["auto", "low", "original"], "auto")) · 流式
+        Responses · DeepSeek Flash \(effort.rawValue.capitalized) · 细节 \(value("DETAIL", ["auto", "low", "original"], "auto")) · 流式
         """
     }
 
@@ -161,6 +163,9 @@ import AppKit
         remember.action = #selector(rememberChanged)
         rememberChanged()
         profile.addItems(withTitles: ["启动默认", "快速 JPEG 544", "均衡 PNG 640", "精细 PNG 原尺寸"])
+        reasoning.addItems(withTitles:["High · 高推理", "Low · 低推理", "None · 关闭推理"])
+        reasoning.target = self
+        reasoning.action = #selector(profileChanged)
         profile.target = self
         profile.action = #selector(profileChanged)
         profileChanged()
@@ -180,7 +185,8 @@ import AppKit
         let note = NSTextField(wrappingLabelWithString:
             "可在所选窗口或整块显示器跨应用移动指针、点击、拖动、滚动、输入文字或按键。\n中文语音由本机 18766 端口识别，定稿后才操作，持续监听改口。\n操作不设次数或时长上限，直到完成、接管、授权失效或出错。\n工作空间模式允许在其他应用操作。菜单栏点人工接管或按 Esc 停止。其他模式手动输入即接管。恢复需重新授权并开始新会话。")
         let options = NSStackView(views: [remember, button("忘记", #selector(forget)), profile])
-        let stack = NSStackView(views: [row, key, options, leaseInfo, goal, note, settings, consent, actions, info, transcript])
+        let mode = NSStackView(views:[NSTextField(labelWithString:"推理强度"), reasoning])
+        let stack = NSStackView(views: [row, key, options, leaseInfo, goal, mode, note, settings, consent, actions, info, transcript])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
@@ -348,6 +354,7 @@ import AppKit
             return
         }
         let environment = sessionEnvironment
+        let selectedEffort = effort
         end("正在切换窗口", "replaced")
         let token = epoch
         receiptCount = 0
@@ -389,7 +396,7 @@ import AppKit
                 }
                 let session = RTProduct(pid: target.pid, windowID: target.id, key: secret, goal: text,
                     optical: false, expiry: expiry, environment: environment,
-                    toolsEnabled: true, displayID: target.displayID, workspace: target.workspace, emit: { [weak self] event in
+                    toolsEnabled: true, displayID: target.displayID, workspace: target.workspace, effort: selectedEffort, emit: { [weak self] event in
                         guard let self, self.epoch == token else { return }
                         let kind = event["kind"] as? String
                         if kind != "stopped" { self.optical?.ingest(event) }
@@ -473,6 +480,15 @@ import AppKit
         let buttons = Set(titles(stack))
         precondition(buttons.isSuperset(of: ["工作空间…", "刷新", "忘记", "开始", "语音开始", "取消", "钥匙串记住 2 小时"]))
         precondition(c.profile.itemTitles == ["启动默认", "快速 JPEG 544", "均衡 PNG 640", "精细 PNG 原尺寸"])
+        precondition(c.effort == .high)
+        for (index, choice) in RTModel.Effort.allCases.enumerated() {
+            c.reasoning.selectItem(at:index)
+            c.consent.state = .on
+            c.profileChanged()
+            precondition(c.effort == choice && c.consent.state == .off)
+            precondition(c.settings.stringValue.contains(choice.rawValue.capitalized))
+        }
+        c.reasoning.selectItem(at:0)
         let presets = [["full","544","jpeg"], ["full","640","png"], ["full","0","png"]]
         for (index, preset) in presets.enumerated() {
             c.consent.state = .on

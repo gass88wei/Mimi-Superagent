@@ -31,7 +31,7 @@ FIELDS = set(
     MARKS
     + ["seq", "at", "shown", "received", "x", "y", "down", "connection_reused", "proxy"]
 )
-EXTRA_MARKS = {"completed_at", "first_action_ready", "base64_end", "policy_at", "build_end", "stream_end", "usage_at"}
+EXTRA_MARKS = {"reasoning_start", "arguments_start", "text_start", "completed_at", "first_action_ready", "base64_end", "policy_at", "build_end", "stream_end", "usage_at"}
 FLAGS = ("connection_reused", "proxy", "protocol_h2", "protocol_h3", "preencode_hit")
 COUNTERS = [
     "prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens",
@@ -873,7 +873,7 @@ def early_stop(board, runtime):
     return None
 
 
-async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=False, native_tools=False, on_demand=False, grounding=None):
+async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=False, native_tools=False, on_demand=False, grounding=None, effort="high"):
     validate_key(key, key_lease)
     env = dict(os.environ)
     env.pop("DEEPSEEK_API_KEY", None)
@@ -952,6 +952,7 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
                 str(app),
                 "--realtime-native",
                 *(["--native-tools"] if native_tools else []),
+                *(["--effort", effort] if native_tools and effort != "high" else []),
                 *(["--on-demand"] if on_demand else []),
                 "--pid",
                 str(target_proc.pid),
@@ -1029,7 +1030,7 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
         await asyncio.gather(*(shutdown(proc) for proc in processes))
 
 
-async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds: list[int], overrides=None, *, key_lease=False, native_tools=False, on_demand=False, grounding=None):
+async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds: list[int], overrides=None, *, key_lease=False, native_tools=False, on_demand=False, grounding=None, effort="high"):
     validate_key(key, key_lease)
     if not seeds or any(not 0 <= seed < 2**64 for seed in seeds):
         raise ValueError("expected UInt64 seeds")
@@ -1053,7 +1054,7 @@ async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds:
         folder.mkdir(parents=True, exist_ok=False)
         try:
             summary = await trial(key, app, target, folder, seed, overrides, key_lease=key_lease,
-                                  native_tools=native_tools, on_demand=on_demand, grounding=grounding)
+                                  native_tools=native_tools, on_demand=on_demand, grounding=grounding, effort=effort)
             summary.setdefault("status", "PASS")
         except RoundFailure as exc:
             summary = {"status": "FAIL", "error": str(exc)}
@@ -1065,7 +1066,7 @@ async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds:
             # success to acceptance of the parallel architecture.
             summary["architecture"] = "FAIL" if summary["status"] == "FAIL" else "UNVERIFIED"
             summary["arm"] = "A" if on_demand else "B"
-            summary["requested"] = {"model": "deepseek-flash", "effort": "high"}
+            summary["requested"] = {"model": "deepseek-flash", "effort": effort}
         summary["seed"] = seed
         (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         results.append(summary)
@@ -1097,7 +1098,12 @@ def main():
     parser.add_argument("--compare-high", action="store_true", help="Paired AB/BA High on identical seeds")
     parser.add_argument("--grounding", choices=["fixed","moving"], help="Use off-grid targets and native capture")
     parser.add_argument("--vision-edge", type=int, default=0, help="Optional encoder long edge for grounding only")
+    parser.add_argument("--effort", choices=["high","low","none"], help="DeepSeek Responses reasoning effort")
     args = parser.parse_args()
+    if args.effort and args.compare_high:
+        parser.error("--compare-high always uses high effort")
+    if args.effort:
+        args.native_tools = True
     if args.grounding and args.compare_high:
         parser.error("Run grounding separately from the original High A/B")
     if args.vision_edge < 0 or (args.vision_edge and not args.grounding):
@@ -1106,6 +1112,8 @@ def main():
         getpass.getpass() if sys.stdin.isatty() else sys.stdin.readline().rstrip("\r\n")
     )
     options = vars(args)
+    if not args.effort:
+        options.pop("effort")
     paired = options.pop("compare_high")
     edge = options.pop("vision_edge")
     if args.grounding:
