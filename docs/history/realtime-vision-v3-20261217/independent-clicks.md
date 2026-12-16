@@ -1,5 +1,7 @@
 # 独立点击与会话历史验证 · 2026-12-17
 
+本文保留仅首击提前版本的历史证据。最新版本按动作逐项判断，见[连续独立点击验证](independent-sequences.md)。
+
 代码与测试固定在 [cab08de](https://github.com/mor765504-gif/Mimi-Superagent/commit/cab08dea893960c1bf254c5b726be77c2f643bb2)，前一版为 [b4ad10b](https://github.com/mor765504-gif/Mimi-Superagent/commit/b4ad10b95b8e140f7ca6a4e7b968207449fd34a8)。在 macOS 27.2 arm64、Swift 6.4.2 上测试。保留[此前的后继推理验证](README.md)，本次另测后继动作实际投递的时刻。
 
 **本机不扣住尾包时没有观察到提速。** 只有前驱尾包还未到达、后继动作已就绪且满足独立性条件时，提前投递才有机会减少等待。本轮未调用 DeepSeek，未向用户桌面发送输入。实际模型采用标记的频率、真实前台焦点识别、CGEvent 落点、命中率及端到端性能仍待实机验证。
