@@ -545,7 +545,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
 
   // AX does not expose a public CGWindowID. Require an unambiguous geometry
   // match and a focused child of the same AX window.
-  @MainActor private func focused(_ rect: CGRect) -> AXUIElement? {
+  @MainActor private func focused(_ rect: CGRect, matching expected: UInt32? = nil) -> AXUIElement? {
     guard let pid = displayID == nil ? self.pid : NSWorkspace.shared.frontmostApplication?.processIdentifier,
           pid > 0, pid != getpid() else { return nil }
     let app = AXUIElementCreateApplication(pid)
@@ -568,6 +568,17 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
         rect.contains(CGRect(origin: origin, size: size))),
       let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
     else { return nil }
+    if let expected {
+      let geometry = CGRect(origin: origin, size: size)
+      let matching = list.compactMap { row -> UInt32? in
+        guard row[kCGWindowOwnerPID as String] as? Int32 == pid,
+              row[kCGWindowLayer as String] as? Int == 0,
+              let data = row[kCGWindowBounds as String] as? NSDictionary,
+              CGRect(dictionaryRepresentation:data) == geometry else { return nil }
+        return row[kCGWindowNumber as String] as? UInt32
+      }
+      guard matching == [expected] else { return nil }
+    }
     if displayID != nil { return (child as! AXUIElement) }
     for item in list where item[kCGWindowOwnerPID as String] as? Int32 == pid &&
       item[kCGWindowNumber as String] as? UInt32 != windowID {
@@ -577,10 +588,33 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     return (child as! AXUIElement)
   }
 
-  // A blinking cursor or a clock tick should not invalidate keyboard input.
-  // Bind the recipient when choosing the observation, then compare AX identity.
-  // Only the bound-window plain-click path posts down/up synchronously.
-  var canPipelineClicks: Bool { displayID == nil && !gridOnly }
+  var desktop: Bool { displayID != nil }
+  var canPipelineClicks: Bool { !gridOnly }
+
+  // For pipelining only. An ordinary cross-app click is still possible on
+  // the ordered path, but never treat a change of foreground window as independent.
+  @MainActor private func foregroundWindow(at point: CGPoint) -> UInt32? {
+    let screen = NSPoint(x:point.x, y:CGDisplayBounds(CGMainDisplayID()).height-point.y)
+    guard let id = UInt32(exactly:NSWindow.windowNumber(at:screen, belowWindowWithWindowNumber:0)), id > 0,
+          let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
+          let row = (CGWindowListCopyWindowInfo(.optionIncludingWindow,id) as? [[String:Any]])?.first,
+          row[kCGWindowOwnerPID as String] as? Int32 == app.processIdentifier,
+          row[kCGWindowLayer as String] as? Int == 0,
+          row[kCGWindowIsOnscreen as String] as? Bool == true else { return nil }
+    let rect = lock.withLock { bounds }
+    guard focused(rect,matching:id) != nil else { return nil }
+    return id
+  }
+
+  @MainActor func clickScope(_ command: RTCommand, source: RTFrame) -> UInt32? {
+    guard canPipelineClicks, command.op == "click", source.binding == binding,
+          source.contains(command.x, command.y) else { return nil }
+    let rect = lock.withLock { bounds }
+    let point = CGPoint(x:rect.minX+(CGFloat(command.x)+0.5)*rect.width/CGFloat(source.width),
+                        y:rect.minY+(CGFloat(command.y)+0.5)*rect.height/CGFloat(source.height))
+    guard valid(rect,at:point) else { return nil }
+    return foregroundWindow(at:point)
+  }
 
   @MainActor func keyboardGuard() -> @MainActor () -> Bool {
     let rect = lock.withLock { bounds }
@@ -591,12 +625,12 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     }
   }
 
-  func post(command c: RTCommand, source: RTFrame,
+  func post(command c: RTCommand, source: RTFrame, clickWindow: UInt32? = nil,
             focusGuard: (@MainActor () -> Bool)? = nil,
             motion: @escaping @MainActor (Double, Double, String, Double) -> Void = { _,_,_,_ in },
             completion: @escaping (Bool, Double) -> Void) throws {
-    if displayID == nil && c.op == "click" && c.modifiers.isEmpty {
-      try post(x: c.x, y: c.y, source: source, completion: completion)
+    if c.op == "click" && c.modifiers.isEmpty {
+      try plainClick(x:c.x, y:c.y, source:source, clickWindow:clickWindow, completion:completion)
       return
     }
     let (rect, ticket) = try lock.withLock {
@@ -777,8 +811,16 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   }
 
   func post(x: Int, y: Int, source: RTFrame, completion: @escaping (Bool, Double) -> Void) throws {
+    guard !desktop else { throw SurfaceError.invalidClick }
+    try plainClick(x:x, y:y, source:source, clickWindow:nil, completion:completion)
+  }
+
+  // Both scopes post a complete down/up pair before returning on MainActor.
+  // Desktop clicks use global Quartz coordinates, without a synthetic window ID.
+  private func plainClick(x: Int, y: Int, source: RTFrame, clickWindow: UInt32?,
+                          completion: @escaping (Bool, Double) -> Void) throws {
     let (rect, ticket) = try lock.withLock {
-      guard displayID == nil, !closed, source.binding == binding, let latest, source.agrees(with: latest, x: x, y: y)
+      guard !closed, source.binding == binding, let latest, source.agrees(with: latest, x: x, y: y)
       else { throw SurfaceError.invalidClick }
       return (bounds, generation)
     }
@@ -791,15 +833,19 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       else { completion(false, 0); return }
       for event in [down, up] {
         event.setIntegerValueField(.eventSourceUserData, value: marker)
-        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
-        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
+        event.flags = []
+        if !desktop {
+          event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
+          event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
+        }
         event.setIntegerValueField(.mouseEventClickState, value: 1)
       }
       // AppKit uses the bottom-left of the primary display, Quartz the top-left.
       let screenPoint = NSPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y)
       guard CGPreflightScreenCaptureAccess(), CGPreflightPostEventAccess(), valid(rect, at: point),
-        NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-        NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0) == Int(windowID)
+        desktop || (NSWorkspace.shared.frontmostApplication?.processIdentifier == pid &&
+          NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0) == Int(windowID)),
+        clickWindow == nil || foregroundWindow(at:point) == clickWindow
       else { completion(false, 0); return }
       let time: Double = lock.withLock {
         guard !closed, ticket == generation, let latest, source.agrees(with: latest, x: x, y: y) else { return 0 }

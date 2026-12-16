@@ -31,7 +31,7 @@ FIELDS = set(
     MARKS
     + ["seq", "at", "shown", "received", "x", "y", "down", "connection_reused", "proxy"]
 )
-EXTRA_MARKS = {"first_action_ready", "base64_end", "policy_at", "build_end", "stream_end", "usage_at"}
+EXTRA_MARKS = {"completed_at", "first_action_ready", "base64_end", "policy_at", "build_end", "stream_end", "usage_at"}
 FLAGS = ("connection_reused", "proxy", "protocol_h2", "protocol_h3", "preencode_hit")
 COUNTERS = [
     "prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens",
@@ -61,6 +61,7 @@ EXTRA = set(VISUAL) | {
     "waiting_for_frame",
     "enqueued",
     "promoted",
+    "early_grant",
     "reconciled",
     "receipt_unknown",
     "turn_failed",
@@ -165,11 +166,13 @@ def clean(event, board=False):
     for name in (
         ("correct",)
         if board
-        else ("ok", "lookahead", "provisional", "duplicate", "target_changed", "relevant", *VISUAL)
+        else ("ok", "independent", "sealed", "scope_verified", "pipelined", "early", "lookahead", "provisional", "duplicate", "target_changed", "relevant", *VISUAL)
     ):
         if name in event and type(event[name]) is bool:
             row[name] = event[name]
     if not board:
+        if kind == "post" and event.get("op") == "click":
+            row["op"] = "click"
         if event.get("level") in ("L1", "L3"):
             row["level"] = event["level"]
         if event.get("visual_state") in (
@@ -220,6 +223,9 @@ def clean(event, board=False):
 def concurrency_evidence(rows):
     """Count causal overlaps, never treating a scheduled task as a network send."""
     starts, reconciled, promoted, posts, receipts = {}, {}, {}, {}, {}
+    grants, completion_start = {}, {}
+    invalid_tails = set()
+    early_confirmed = 0
     calls, parsed, frames, admitted = {}, {}, {}, []
     uploads, headers = {}, {}
     violations = []
@@ -234,7 +240,11 @@ def concurrency_evidence(rows):
             starts[rid] = row
             if "predecessor" in row:
                 children[row["predecessor"]].append(rid)
+        if kind == "turn_failed" or row.get("invalid_stream"):
+            invalid_tails.add(rid)
         if kind in {"network", "decision"}:
+            if "completed_at" in row:
+                completion_start[rid] = row["completed_at"]
             if "request" in row:
                 calls[rid] = row["request"]
             if "parsed" in row:
@@ -247,6 +257,10 @@ def concurrency_evidence(rows):
             admitted.append(row)
         if kind == "reconciled":
             reconciled[rid] = at
+        if kind == "early_grant":
+            if rid in grants:
+                violations.append("duplicate_early_grant")
+            grants[rid] = row
         if kind == "promoted":
             promoted[rid] = at
         if "action_id" not in row:
@@ -285,6 +299,29 @@ def concurrency_evidence(rows):
             for (rid, _), row in posts.items():
                 if rid != child:
                     continue
+                if row.get("early"):
+                    grant = grants.get(child, {})
+                    preceding = [(k, p) for k, p in posts.items() if k[0] == parent]
+                    safe = (
+                        grant.get("predecessor") == parent and grant["at"] <= row["at"]
+                        and ack.get("ok") and shown is not None and "down" in ack and ack["down"] < shown
+                        and prior.get("sealed") and row.get("ordinal") == 0 and row.get("op") == "click"
+                        and row.get("independent") and row.get("scope_verified")
+                        and all(p.get("op") == "click" and p.get("independent") and p.get("scope_verified")
+                                and receipts.get(k, {}).get("ok") and receipts[k]["at"] <= grant["at"]
+                                and any(axis in row and axis in p and abs(row[axis]-p[axis]) > 32
+                                        for axis in ("x", "y"))
+                                for k, p in preceding)
+                    )
+                    if not safe:
+                        violations.append("unsafe_early_input")
+                    elif parent in invalid_tails or parent not in reconciled:
+                        violations.append("unreconciled_early_parent")
+                    elif parent in completion_start and receipts.get((rid, row["action_id"]), {}).get("ok"):
+                        down = receipts[rid, row["action_id"]].get("down")
+                        if down is not None and row["at"] <= down < completion_start[parent]:
+                            early_confirmed += 1
+                    continue
                 if not (ack.get("ok") and parent in reconciled and child in promoted
                         and parent in parsed and shown is not None and "down" in ack
                         and ack["down"] < shown and max(ack["at"], parsed[parent]) <= reconciled[parent]
@@ -311,7 +348,11 @@ def concurrency_evidence(rows):
             if parent in parsed:
                 before_tail += int(sent < parsed[parent])
                 before_both += int(sent < min(ack["at"], parsed[parent]))
+    for (rid, _), row in posts.items():
+        if row.get("early") and (rid not in grants or "predecessor" not in starts.get(rid, {})):
+            violations.append("orphan_early_input")
     return dict(
+        early_grants=len(grants), independent_inputs_before_parent_completion=early_confirmed,
         admitted_during_l1=queued, successor_sends_before_l1=before_receipt,
         successor_sends_before_completion=before_tail, successor_sends_before_both=before_both,
         successor_dispatches_before_both=dispatch_overlap,

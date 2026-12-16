@@ -42,10 +42,13 @@ private final class HeldResponse: URLProtocol {
 
 @available(macOS 14, *)
 @MainActor private final class RecordedSurface: RTInputSurface {
-    let canPipelineClicks = false
+    let canPipelineClicks = true
+    let desktop = true
+    func clickScope(_ command: RTCommand, source: RTFrame) -> UInt32? { 42 }
     private let binding = UUID()
     private var onFrame: ((RTFrame) -> Void)?
     var posts = [Int]()
+    var downTimes = [Double]()
     var callbacks = [(Bool, Double) -> Void]()
     func invalidatePending() {}
     func keyboardGuard() -> @MainActor () -> Bool { { true } }
@@ -60,10 +63,11 @@ private final class HeldResponse: URLProtocol {
                 pixels: Data(repeating: UInt8(seq * 40), count: 512 * 64)))
     }
     func post(
-        command: RTCommand, source: RTFrame, focusGuard: (@MainActor () -> Bool)?,
+        command: RTCommand, source: RTFrame, clickWindow: UInt32?, focusGuard: (@MainActor () -> Bool)?,
         motion: @escaping @MainActor (Double, Double, String, Double) -> Void,
         completion: @escaping (Bool, Double) -> Void
     ) throws {
+        downTimes.append(CACurrentMediaTime())
         posts.append(command.x)
         callbacks.append(completion)
     }
@@ -97,14 +101,14 @@ private final class HeldResponse: URLProtocol {
         precondition(slot.offer(frame(2, 104)))
         precondition(!slot.offer(frame(3, 102)))
         precondition(!slot.offer(frame(4, 100)))
-        precondition(!slot.claim(frame(1,100)))
+        precondition(!slot.claim(frame(1, 100)))
         let result = slot.takeBurst()
         precondition(result?.frame.seq == 4 && result?.conflict == true)
         precondition(slot.offer(frame(5, 102)))
         precondition(!slot.offer(frame(6, 100)))
         precondition(slot.takeBurst()?.conflict == false)
-        precondition(slot.claim(frame(1,100)))
-        precondition(!slot.claim(frame(1,100)))
+        precondition(slot.claim(frame(1, 100)))
+        precondition(!slot.claim(frame(1, 100)))
     }
 
     static func main() async throws {
@@ -114,6 +118,8 @@ private final class HeldResponse: URLProtocol {
             fatalError("transport did not dispatch while predecessor held")
         }
         defer { watchdog.cancel() }
+        let marked = ProcessInfo.processInfo.environment["MIMI_TEST_MARKED"] == "1"
+        let natural = ProcessInfo.processInfo.environment["MIMI_TEST_NATURAL"] == "1"
         let config = URLSessionConfiguration.ephemeral
         #if MIMI_PIPELINE_LOOPBACK
             config.connectionProxyDictionary = [:]
@@ -121,7 +127,8 @@ private final class HeldResponse: URLProtocol {
             config.protocolClasses = [HeldResponse.self]
         #endif
         let surface = RecordedSurface()
-        let model = RTModel(key: "fixture", environment: [:], configuration: config, toolsEnabled: true)
+        let model = RTModel(
+            key: "fixture", environment: [:], configuration: config, toolsEnabled: true, desktop: true)
         var rows = [[String: Any]]()
         #if !MIMI_PIPELINE_LOOPBACK
             var requests = HeldResponse.requests.stream.makeAsyncIterator()
@@ -148,20 +155,30 @@ private final class HeldResponse: URLProtocol {
         func has(_ kind: String, _ id: Int) -> Bool {
             rows.contains { $0["kind"] as? String == kind && $0["request_id"] as? Int == id }
         }
-        await until { has("decision", 2) && has("network", 2) }
-        precondition(has("enqueued", 2) && surface.posts == [20] && !has("decision", 1))
+        if !natural {
+            await until { has("decision", 2) && has("network", 2) }
+            precondition(has("enqueued", 2) && surface.posts == [20] && !has("decision", 1))
+        }
         surface.callbacks[0](true, down)
         await until { has("receipt", 1) }
-        precondition(surface.posts == [20] && !has("promoted", 2))
+        if !natural && !marked { precondition(surface.posts == [20] && !has("promoted", 2)) }
         #if MIMI_PIPELINE_LOOPBACK
-            print("release-parent")
-            fflush(stdout)
+            if !natural {
+                print("release-parent")
+                fflush(stdout)
+            }
         #else
             parent.complete()
         #endif
-        await until { surface.posts == [20, 80] && has("network", 1) }
-        precondition(has("reconciled", 1) && has("promoted", 2))
-        surface.callbacks[1](true, CACurrentMediaTime())
+        await until { surface.posts == [20, 80] }
+        if !natural && marked {
+            precondition(has("early_grant", 2) && !has("decision", 1) && !has("reconciled", 1))
+        } else if !marked {
+            precondition(has("reconciled", 1))
+        }
+        surface.callbacks[1](true, surface.downTimes[1])
+        await until { has("network", 1) && has("network", 2) && has("reconciled", 1) }
+        if !natural { precondition(has("promoted", 2)) }
         await until { has("reconciled", 2) }
         session.stop("manual")
         precondition(!has("turn_failed", 1) && !has("turn_failed", 2))
@@ -170,7 +187,7 @@ private final class HeldResponse: URLProtocol {
             try trace.write(to: URL(fileURLWithPath: path), options: .withoutOverwriting)
         }
         print(
-            "Pipeline PASS: second URLSession response delivered before first receipt and completion; ordered authority preserved"
+            "Pipeline PASS: recorded input and transport gates verified"
         )
     }
 }

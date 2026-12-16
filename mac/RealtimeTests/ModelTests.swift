@@ -349,7 +349,7 @@ extension ModelTests {
             precondition(result.timings["reasoning_tokens"] == 3)
             model.noteReceipt(request:1, action:1, command:result.commands[0], ok:true, down:1)
             model.noteReceipt(request:1, action:1, command:result.commands[0], ok:true, down:1)
-            try model.commit(result, completed:1, request:1)
+            try model.commit(result, completed:1, request:1, goal:"fixture")
             func body() throws -> [String:Any] {
                 let request = try model.makeRequest(goal:"fixture", width:8, height:4, base64:"AQ==")
                 return try JSONSerialization.jsonObject(with: request.httpBody!) as! [String:Any]
@@ -371,17 +371,31 @@ extension ModelTests {
                 for j in [1, 0, 1] {
                     model.noteReceipt(request:i, action:2*i+j, command:result.commands[j], ok:true, down:1)
                 }
-                try model.commit(result, completed:2, request:i)
+                try model.commit(result, completed:2, request:i, goal:"fixture")
             }
             let retained = try body()["input"] as! [[String:Any]]
             precondition(retained.count == 1 + 13 * 5)
             model.noteReceipt(request:14, action:28, command:result.commands[0], ok:true, down:1)
-            do { try model.commit(result, completed:2, request:14); fatalError("missing receipt") } catch {}
-            model.resetContext()
-            let fresh = try body()["input"] as! [[String:Any]]
-            precondition(fresh.count == 1)
-            let text = (fresh[0]["content"] as! [[String:Any]])[0]["text"] as! String
-            precondition(text.contains("click x14") && text.contains("pressKey x12"))
+            do { try model.commit(result, completed:2, request:14, goal:"fixture"); fatalError("missing receipt") } catch {}
+            let revised = try model.makeRequest(goal:"corrected",width:8,height:4,base64:"AQ==")
+            let fields = try JSONSerialization.jsonObject(with:revised.httpBody!) as! [String:Any]
+            let continuation = fields["input"] as! [[String:Any]]
+            precondition(continuation.count == retained.count+1)
+            precondition(continuation[0]["content"] as? String == "fixture")
+            let parts2 = continuation.last!["content"] as! [[String:Any]]
+            precondition(parts2[0]["text"] as? String == "corrected")
+            precondition((parts2[1]["text"] as! String).contains("click #28"))
+            model.noteReceipt(request:15,action:29,command:result.commands[0],ok:true,down:1)
+            try model.commit(result,completed:1,request:15,goal:"corrected")
+            let continued = try model.makeRequest(goal:"corrected",width:8,height:4,base64:"AQ==")
+            let continuedBody = try JSONSerialization.jsonObject(with:continued.httpBody!) as! [String:Any]
+            let history = continuedBody["input"] as! [[String:Any]]
+            precondition(history.compactMap { $0["content"] as? String } == ["fixture","corrected"])
+            let other = RTModel(key:"dummy",toolsEnabled:true)
+            defer { other.cancel() }
+            let newRequest = try other.makeRequest(goal:"separate", width:8,height:4, base64:"AQ==")
+            let newBody = try JSONSerialization.jsonObject(with:newRequest.httpBody!) as! [String:Any]
+            precondition((newBody["input"] as! [[String:Any]]).count == 1)
         }
         let grid = RTModel(key:"dummy", toolsEnabled:true, gridOnly:true)
         defer { grid.cancel() }
@@ -395,6 +409,14 @@ extension ModelTests {
         let idle = try empty.feed(Data("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n".utf8))
         precondition(idle?.0 == "tools" && empty.commands.isEmpty)
         precondition(empty.diagnostics["no_command"] == 1 && empty.diagnostics["final_calls"] == 0)
+        let sealed = RTResponseItems()
+        var last = HighProtocol.click
+        last["arguments"] = #"{"x":319,"y":7,"dispatch":"independent_last"}"#
+        try sealed.receive(["output_index":0,"item":last])
+        do {
+            try sealed.receive(["output_index":1,"item":HighProtocol.key])
+            fatalError("accepted tool after independent_last")
+        } catch {}
         let series = RTResponseItems()
         var deliveredIDs = [String]()
         series.deliver = { deliveredIDs += $0.map(\.callID) }

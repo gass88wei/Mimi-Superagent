@@ -54,6 +54,10 @@ struct ToolCallsTests {
         precondition(actions.map(\.op) == ["click","doubleClick","rightClick","move","drag","scroll","typeText","pressKey","done"])
         precondition(actions[4].y2 == 4 && actions[5].dy == -2 && actions[6].text == "a); \"中文\"" && actions[7].modifiers == ["shift"])
         let point = #"{"x":1,"y":2}"#
+        let independent = try RTToolStream.decode(id:"f",name:"click",arguments:#"{"x":1,"y":2,"dispatch":"independent_last"}"#)
+        precondition(independent[0].independentClick)
+        rejected([call("click",#"{"x":1,"y":2,"dispatch":"anything"}"#)])
+        rejected([call("move",#"{"x":1,"y":2,"dispatch":"independent"}"#)])
         let direct = try batch([call("click",point),call("doubleClick",point,1,"b"),call("rightClick",point,2,"c"),
             call("scroll",#"{"x":1,"y":2,"dx":-1,"dy":0}"#,3,"d"),call("move",point,4,"e"),
             call("drag",#"{"x":1,"y":2,"x2":3,"y2":4}"#,5,"f"),call("typeText",#"{"text":"字"}"#,6,"g"),

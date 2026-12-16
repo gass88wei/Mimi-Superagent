@@ -70,11 +70,13 @@ final class RTFrameSlot: @unchecked Sendable {
 @available(macOS 14, *)
 @MainActor protocol RTInputSurface: AnyObject {
     var canPipelineClicks: Bool { get }
+    var desktop: Bool { get }
+    func clickScope(_ command: RTCommand, source: RTFrame) -> UInt32?
     func start(onFrame: @escaping (RTFrame) -> Void, onStop: @escaping (String) -> Void) async throws
     func invalidatePending()
     func keyboardGuard() -> @MainActor () -> Bool
     func snapshot() async throws -> Int?
-    func post(command: RTCommand, source: RTFrame, focusGuard: (@MainActor () -> Bool)?,
+    func post(command: RTCommand, source: RTFrame, clickWindow: UInt32?, focusGuard: (@MainActor () -> Bool)?,
               motion: @escaping @MainActor (Double,Double,String,Double) -> Void,
               completion: @escaping (Bool,Double) -> Void) throws
     func post(x: Int, y: Int, source: RTFrame, completion: @escaping (Bool,Double) -> Void) throws
@@ -572,7 +574,7 @@ extension RTSurface: RTInputSurface {}
                 }
             }
             if let batch {
-                try surface.post(command: result, source: source, focusGuard:nil, motion: { [weak self] x, y, phase, at in
+                try surface.post(command: result, source: source, clickWindow:nil, focusGuard:nil, motion: { [weak self] x, y, phase, at in
                     guard let self, !self.stopped, self.version == revision else { return }
                     self.record(["kind":"motion","action_id":id,"seq":seq,"x":x,"y":y,"phase":phase,"at":at],
                                 revision, id:request, action:id)

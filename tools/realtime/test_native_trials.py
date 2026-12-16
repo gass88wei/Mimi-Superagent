@@ -87,6 +87,32 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         double = normal + [dict(normal[2], request_id=3, at=2.2)]
         self.assertIn("duplicate_successor", check(*double)["violations"])
 
+    def test_early_click_needs_explicit_seal_and_receipts(self):
+        flags = dict(independent=True, scope_verified=True, op="click", ordinal=0, y=16)
+        rows = [
+            dict(kind="post", request_id=1, action_id=1, at=1, sealed=True, x=5, **flags),
+            dict(kind="frame", seq=2, shown=2, at=2),
+            dict(kind="request_started", seq=2, request_id=2, predecessor=1, at=2.1),
+            dict(kind="receipt", request_id=1, action_id=1, at=3, ok=True, down=1.1),
+            dict(kind="early_grant", request_id=2, predecessor=1, at=4),
+            dict(kind="post", request_id=2, action_id=2, at=4.1, early=True, x=80, **flags),
+            dict(kind="receipt", request_id=2, action_id=2, at=4.5, ok=True, down=4.3),
+            dict(kind="network", request_id=1, at=6, completed_at=4.9, parsed=5),
+            dict(kind="reconciled",request_id=1,at=6.1),
+        ]
+        evidence = concurrency_evidence(list(map(clean, rows)))
+        self.assertEqual(evidence["violations"], [])
+        self.assertEqual(evidence["independent_inputs_before_parent_completion"], 1)
+        post_parse = rows.copy()
+        post_parse[7] = dict(rows[7],completed_at=4.2)
+        self.assertEqual(concurrency_evidence(post_parse)["independent_inputs_before_parent_completion"], 0)
+        self.assertIn("unreconciled_early_parent", concurrency_evidence(rows[:-1])["violations"])
+        for index, delta in [(0, dict(sealed=False)), (3, dict(at=4.2)), (5, dict(x=36)),
+                             (5, dict(scope_verified=False)), (5, dict(ordinal=1)), (5, dict(op="pressKey"))]:
+            altered = rows.copy()
+            altered[index] = dict(altered[index], **delta)
+            self.assertIn("unsafe_early_input", concurrency_evidence(list(map(clean, altered)))["violations"])
+
     def test_precompletion_and_warmup_feedback(self):
         rows = [
             dict(kind="post", request_id=1, action_id=1, seq=1, at=2.9),

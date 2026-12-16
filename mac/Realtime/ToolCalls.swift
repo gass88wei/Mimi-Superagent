@@ -8,13 +8,18 @@ struct RTCommand: Sendable, Equatable {
     let text: String
     let modifiers: [String]
     let callID: String
+    let dispatch: String?
+    var independentClick: Bool {
+        op == "click" && modifiers.isEmpty && (dispatch == "independent" || dispatch == "independent_last")
+    }
 
     init(op: String, x: Int = 0, y: Int = 0, x2: Int = 0, y2: Int = 0,
-         dx: Int = 0, dy: Int = 0, text: String = "", modifiers: [String] = [], callID: String = "") {
+         dx: Int = 0, dy: Int = 0, text: String = "", modifiers: [String] = [], callID: String = "", dispatch: String? = nil) {
         self.op = op
         self.x = x; self.y = y; self.x2 = x2; self.y2 = y2
         self.dx = dx; self.dy = dy
         self.text = text; self.modifiers = modifiers; self.callID = callID
+        self.dispatch = dispatch
     }
 }
 
@@ -187,7 +192,14 @@ struct RTToolStream {
         }
     }
 
-    private static func command(_ op: String, _ args: Object, _ id: String) throws -> RTCommand {
+    private static func command(_ op: String, _ raw: Object, _ id: String) throws -> RTCommand {
+        var args = raw
+        var dispatch: String?
+        if let value = args.removeValue(forKey: "dispatch") {
+            guard op == "click", let marker = value as? String,
+                  ["independent","independent_last"].contains(marker) else { throw ToolError.invalid }
+            dispatch = marker
+        }
         guard op != "run_code", let fields = specs.first(where: { $0.0 == op })?.1,
               Set(args.keys).isSubset(of: fields),
               let modifiers = (args["modifiers"] ?? [String]()) as? [String],
@@ -203,7 +215,7 @@ struct RTToolStream {
         func n(_ k: String) -> Int { args[k] as? Int ?? 0 }
         guard op != "scroll" || n("dx") != 0 || n("dy") != 0 else { throw ToolError.invalid }
         return RTCommand(op: op, x:n("x"), y:n("y"), x2:n("x2"), y2:n("y2"), dx:n("dx"), dy:n("dy"),
-                         text:(args["key"] ?? args["text"]) as? String ?? "", modifiers:modifiers, callID:id)
+                         text:(args["key"] ?? args["text"]) as? String ?? "", modifiers:modifiers, callID:id, dispatch:dispatch)
     }
 
     static func decode(id: String, name: String, arguments: String) throws -> [RTCommand] {

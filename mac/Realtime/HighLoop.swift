@@ -6,7 +6,10 @@ import QuartzCore
 @available(macOS 14, *)
 @MainActor final class RTHighLoop {
     private final class Turn {
-        let id, revision: Int
+        let id: Int
+        var revision: Int
+        var earlyFrom: Int?
+        var committedIntent: String?
         let source: RTFrame
         let goal: String
         let focus: @MainActor () -> Bool
@@ -14,6 +17,8 @@ import QuartzCore
         var consumer, approval, observation: Task<Void, Never>?
         var queue = [RTCommand]()
         var cursor = 0
+        // One entry for each submitted command, even when the scope is unknown.
+        var windows = [UInt32?]()
         var result: RTDecision?
         var stale = false
         var reconciled = false
@@ -92,6 +97,12 @@ import QuartzCore
     private var frame: RTFrame?
     private var parked: RTFrame?
     private var owner, successor: Turn?
+    // A sealed turn may finish its network tail after transferring the sole
+    // input authority. It has no permission to emit any further commands.
+    private var closing: Turn?
+    // Only one certified child can have effects while a sealed parent closes.
+    // A correction revokes its authority, but it still owes ordered history.
+    private var historyOnly: Turn?
     private var requestID = 0
     private var actionID = 0
     private var outstanding = [Int: Input]()
@@ -146,7 +157,7 @@ import QuartzCore
     }
 
     private func owns(_ turn: Turn) -> Bool {
-        !stopped && (owner === turn || successor === turn)
+        !stopped && (owner === turn || successor === turn || closing === turn)
     }
 
     private func discardSuccessor() {
@@ -161,15 +172,29 @@ import QuartzCore
     func invalidatePrediction() {
         discardSuccessor()
         if let turn = owner, turn.promoted && turn.cursor == 0 {
-            invalidate()
+            watch(nil)
+            turn.cancel()
+            log("cancellation", turn)
+            owner = closing
+            closing = nil
             parked = nil
+            kick()
         }
     }
 
-    private func invalidate() {
+    private func invalidate(keepTail: Bool = false) {
+        if !keepTail { historyOnly = nil }
+        if !keepTail, let parent = closing {
+            closing = nil
+            parent.cancel()
+            log("cancellation", parent)
+        }
         watch(nil)
         discardSuccessor()
         if let old = owner {
+            if keepTail && old.cursor > 0 && !old.reconciled && old.result != nil {
+                historyOnly = old
+            }
             owner = nil
             old.cancel()
             log("cancellation", old)
@@ -182,10 +207,15 @@ import QuartzCore
         self.revision = revision
         self.final = final
         self.ready = ready
-        if !compatible {
+        if compatible {
+            // ASR partial -> equivalent final keeps the authority generation.
+            owner?.revision = revision
+            successor?.revision = revision
+        } else {
             surface.invalidatePending()
-            invalidate()
-            model.resetContext()
+            invalidate(keepTail: true)
+            // The session owns history. A correction revokes execution
+            // authority without erasing completed turns or unresolved L1s.
             parked = nil
             unchangedClicks.removeAll()
             rejectedClicks.removeAll()
@@ -312,10 +342,14 @@ import QuartzCore
             } catch {
                 guard let self, let turn, self.owns(turn), !Task.isCancelled else { return }
                 if error is CancellationError {
-                    if self.successor === turn {
+                    if self.closing === turn || turn.cursor > 0 {
+                        self.end("invalid_stream")
+                    } else if self.owner === turn && turn.earlyFrom != nil && self.closing != nil {
+                        self.invalidatePrediction()
+                    } else if self.successor === turn {
                         self.discardSuccessor()
                     } else {
-                        self.invalidate()
+                        self.invalidate(keepTail: true)
                         self.parked = nil
                     }
                     self.kick()
@@ -328,11 +362,13 @@ import QuartzCore
 
     private func fail(_ turn: Turn, _ why: String) {
         log("turn_failed", turn)
-        if successor === turn {
+        if closing === turn {
+            end(why)
+        } else if successor === turn {
             discardSuccessor()
             kick()
         } else if !final {
-            invalidate()
+            invalidate(keepTail: true)
             ready = false
         } else {
             end(why)
@@ -341,6 +377,10 @@ import QuartzCore
 
     private func admit(_ commands: [RTCommand], to turn: Turn) {
         guard !commands.isEmpty else { return }
+        guard closing !== turn, turn.queue.last?.dispatch != "independent_last" else {
+            fail(turn, "invalid_stream")
+            return
+        }
         if turn === owner { discardSuccessor() }
         log("item_ready", turn, ["count": commands.count])
         for command in commands {
@@ -364,6 +404,10 @@ import QuartzCore
 
     private func advance() {
         guard !stopped, ready, let frame, !goal.isEmpty else { return }
+        if let old = historyOnly, closing == nil, outstanding.isEmpty, let result = old.result {
+            guard reconcile(old, result) else { return }
+            historyOnly = nil
+        }
         guard let turn = owner else {
             if let parked, !frame.changed(from: parked) { return }
             let note = outstanding.isEmpty ? nil : "Earlier input is still unconfirmed. Do not replay it."
@@ -371,10 +415,25 @@ import QuartzCore
             return
         }
         guard final, !model.onDemand || turn.result != nil else { return }
+        if let parent = closing {
+            if let result = parent.result {
+                guard reconcile(parent, result) else { return }
+                closing = nil
+                parent.cancel()
+                if turn.earlyFrom == parent.id { log("promoted", turn, ["predecessor": parent.id]) }
+                if historyOnly != nil {
+                    kick()
+                    return
+                }
+            } else if turn.earlyFrom != parent.id || turn.cursor > 0 || turn.stale {
+                // The exception covers the first certified click only.
+                return
+            }
+        }
         if turn.goal.utf8.elementsEqual(goal.utf8) == false && turn.cursor == 0,
             !turn.queue.isEmpty, !RTRuntime.matchesVerb(turn.goal, command: turn.queue.first)
         {
-            invalidate()
+            invalidate(keepTail: true)
             kick()
             return
         }
@@ -400,24 +459,28 @@ import QuartzCore
             )
         }
         guard outstanding.isEmpty else { return }
+        if turn.result == nil, let child = successor,
+            independentWindow(parent: turn, child: child) != nil
+        {
+            // No in-flight input, no more actions allowed on the predecessor.
+            // Keep its SSE and commit responsibilities alive without blocking
+            // the independent child's first click.
+            closing = turn
+            child.earlyFrom = turn.id
+            owner = child
+            successor = nil
+            child.promoted = true
+            log("early_grant", child, ["predecessor": turn.id])
+            kick()
+            return
+        }
         if model.gridOnly && turn.last != nil && !turn.checked && successor == nil
             && (!model.onDemand || turn.result != nil) && !(turn.last?.changed(frame) ?? false)
         {
             refreshGrid(turn)
         }
         guard let result = turn.result else { return }
-        if !turn.reconciled {
-            do {
-                if !result.commands.isEmpty {
-                    try model.commit(result, completed: turn.cursor, request: turn.id)
-                }
-            } catch {
-                end(model.stopReason(error))
-                return
-            }
-            turn.reconciled = true
-            log("reconciled", turn, ["count": turn.cursor])
-        }
+        guard reconcile(turn, result) else { return }
         if turn.terminal == "done" && !model.gridOnly {
             end("done")
             return
@@ -510,18 +573,64 @@ import QuartzCore
         }
     }
 
+    private func reconcile(_ turn: Turn, _ result: RTDecision) -> Bool {
+        if turn.reconciled { return true }
+        do {
+            if !result.commands.isEmpty {
+                try model.commit(
+                    result, completed: turn.cursor, request: turn.id, goal: turn.committedIntent ?? goal)
+            }
+        } catch {
+            end(model.stopReason(error))
+            return false
+        }
+        turn.reconciled = true
+        log("reconciled", turn, ["count": turn.cursor])
+        return true
+    }
+
+    private func separate(_ a: RTCommand, _ b: RTCommand) -> Bool {
+        abs(Double(a.x) - Double(b.x)) > 32 || abs(Double(a.y) - Double(b.y)) > 32
+    }
+
+    private func independentWindow(parent: Turn, child: Turn) -> UInt32? {
+        guard surface.canPipelineClicks, !model.onDemand, !model.gridOnly,
+            outstanding.isEmpty, final, !parent.stale, parent.terminal == nil,
+            parent.revision == revision, child.revision == revision,
+            parent.cursor == parent.queue.count, parent.windows.count == parent.cursor,
+            let previous = parent.last, let down = previous.down, down > 0,
+            previous.command.dispatch == "independent_last", previous.changed(child.source),
+            let frame, !frame.changed(from: child.source), child.cursor == 0,
+            let click = child.queue.first, click.independentClick,
+            let window = surface.clickScope(click, source: child.source),
+            parent.windows.allSatisfy({ $0 == window }),
+            parent.queue.allSatisfy({ $0.independentClick && separate($0, click) }),
+            parent.focus(), child.focus()
+        else { return nil }
+        return window
+    }
+
     private func canSend(_ command: RTCommand, in turn: Turn) -> Bool {
         if outstanding.isEmpty { return true }
-        guard surface.canPipelineClicks, !model.gridOnly, command.op == "click" else { return false }
+        guard surface.canPipelineClicks, !model.gridOnly, !model.onDemand,
+            command.op == "click"
+        else { return false }
+        if surface.desktop {
+            guard command.independentClick, turn.focus(),
+                turn.queue.prefix(turn.cursor).allSatisfy({ $0.independentClick && separate($0, command) }),
+                let window = surface.clickScope(command, source: turn.source),
+                turn.windows.allSatisfy({ $0 == window })
+            else { return false }
+        }
         return outstanding.values.allSatisfy {
             $0.request == turn.id && $0.command.op == "click"
-                && (abs(Double($0.command.x) - Double(command.x)) > 32
-                    || abs(Double($0.command.y) - Double(command.y)) > 32)
+                && (!surface.desktop || $0.command.independentClick) && separate($0.command, command)
         }
     }
 
     private func valid(_ command: RTCommand, in turn: Turn) -> Bool {
         guard !stopped, owner === turn, final, let frame else { return false }
+        if let parent = closing, independentWindow(parent: parent, child: turn) == nil { return false }
         if command.op == "typeText" || command.op == "pressKey" {
             return turn.focus()
         }
@@ -542,6 +651,9 @@ import QuartzCore
     }
 
     private func authorize(_ command: RTCommand, in turn: Turn) {
+        let pipelined = !outstanding.isEmpty
+        let scoped = closing != nil || pipelined && surface.desktop
+        let window = command.independentClick ? surface.clickScope(command, source: turn.source) : nil
         turn.approval = Task { [weak self, weak turn] in
             guard let self, let turn, self.owner === turn, !Task.isCancelled else { return }
             self.drain()
@@ -566,11 +678,11 @@ import QuartzCore
                 self.end("declined")
                 return
             }
-            self.post(command, in: turn)
+            self.post(command, in: turn, window: window, scoped: scoped, pipelined: pipelined)
         }
     }
 
-    private func post(_ command: RTCommand, in turn: Turn) {
+    private func post(_ command: RTCommand, in turn: Turn, window: UInt32?, scoped: Bool, pipelined: Bool) {
         guard let current = frame else { return }
         actionID += 1
         let keyboard = command.op == "typeText" || command.op == "pressKey"
@@ -580,6 +692,19 @@ import QuartzCore
         report("authorized", input, coords)
         report("validated", input, coords)
         guard !stopped, owner === turn, !Task.isCancelled else { return }
+        if scoped
+            && (window == nil || !turn.focus() || !canSend(command, in: turn) || !valid(command, in: turn)
+                || surface.clickScope(command, source: turn.source) != window)
+        {
+            log("stale", turn)
+            if closing != nil || (turn.promoted && turn.cursor == 0) {
+                invalidatePrediction()
+            } else {
+                turn.stale = true
+                kick()
+            }
+            return
+        }
         if turn.promoted && turn.cursor == 0 && !claim(turn.source) {
             log("stale", turn)
             invalidatePrediction()
@@ -589,7 +714,8 @@ import QuartzCore
         do {
             input.posted = CACurrentMediaTime()
             try surface.post(
-                command: command, source: input.source, focusGuard: keyboard ? turn.focus : nil,
+                command: command, source: input.source, clickWindow: window,
+                focusGuard: keyboard ? turn.focus : nil,
                 motion: { [weak self] x, y, phase, at in
                     guard let self, !self.stopped, self.owner === turn else { return }
                     self.report("motion", input, ["x": x, "y": y, "phase": phase, "at": at])
@@ -603,6 +729,8 @@ import QuartzCore
             return
         }
         watch(nil)
+        if turn.committedIntent == nil { turn.committedIntent = goal }
+        turn.windows.append(window)
         turn.cursor += 1
         turn.last = input
         turn.childAttempted = false
@@ -615,6 +743,8 @@ import QuartzCore
             "post", input,
             [
                 "x": command.x, "y": command.y, "op": command.op,
+                "independent": command.independentClick, "sealed": command.dispatch == "independent_last",
+                "scope_verified": window != nil, "pipelined": pipelined, "early": closing != nil,
                 "x2": command.x2, "y2": command.y2, "at": input.posted, "ordinal": turn.cursor - 1,
             ])
         kick()
@@ -638,7 +768,9 @@ import QuartzCore
         if ok && input.command.op == "click", let current = frame, !input.changed(current) {
             unverifiedClicks[input.point] = down
         }
-        guard input.revision == revision else {
+        // Equivalent wording changes ASR revision IDs, not the owning request.
+        guard owner?.id == input.request || closing?.id == input.request else {
+            if !ok && historyOnly?.id == input.request { historyOnly = nil }
             feedback.removeValue(forKey: input.id)
             kick()
             return

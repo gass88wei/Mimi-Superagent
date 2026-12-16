@@ -18,6 +18,10 @@ struct RTCommand: Sendable, Equatable {
     let op: String
     var x = 0, y = 0, x2 = 0, y2 = 0, dx = 0, dy = 0
     var text = "", modifiers = [String](), callID = ""
+    var dispatch: String? = nil
+    var independentClick: Bool {
+        op == "click" && modifiers.isEmpty && (dispatch == "independent" || dispatch == "independent_last")
+    }
 }
 
 @available(macOS 14.0, *)
@@ -46,12 +50,11 @@ struct RTDecision: Sendable {
     }
     func finish(request: Int) { channels[request]?.finish() }
     func reject(request: Int) { channels[request]?.finish(throwing:URLError(.badServerResponse)) }
-    func resetContext() {}
     var receipts = [Int]()
     func noteReceipt(request: Int, action: Int, command: RTCommand, ok: Bool, down: Double) {
         if ok || down > 0 { receipts.append(action) }
     }
-    func commit(_ result: RTDecision, completed: Int, request: Int) throws {
+    func commit(_ result: RTDecision, completed: Int, request: Int, goal: String) throws {
         precondition(completed <= result.commands.count)
         prefixes.append(completed)
     }
@@ -117,6 +120,10 @@ struct RTDecision: Sendable {
     func invalidatePending() { invalidations += 1 }
     var focusOK = true
     var canPipelineClicks = false
+    var desktop = false
+    var window: UInt32? = 101
+    var postedWindows = [UInt32?]()
+    func clickScope(_ command: RTCommand, source: RTFrame) -> UInt32? { window }
     var onSnapshot: (() -> Void)?
     func keyboardGuard() -> @MainActor () -> Bool { { self.focusOK } }
     private var lastSeq: Int?
@@ -126,8 +133,9 @@ struct RTDecision: Sendable {
         return lastSeq
     }
     var native = [String]()
-    func post(command: RTCommand, source: RTFrame, focusGuard: (@MainActor () -> Bool)? = nil, motion: @escaping @MainActor (Double, Double, String, Double) -> Void,
+    func post(command: RTCommand, source: RTFrame, clickWindow: UInt32?, focusGuard: (@MainActor () -> Bool)? = nil, motion: @escaping @MainActor (Double, Double, String, Double) -> Void,
               completion: @escaping (Bool, Double) -> Void) throws {
+        postedWindows.append(clickWindow)
         native.append(command.op)
         try post(x: command.x, y: command.y, source: source, completion: completion)
     }
@@ -409,7 +417,117 @@ struct RTDecision: Sendable {
         print("Cancellation, focus, partial input, stale successor, silent miss and late L1 PASS")
     }
 
+    static func desktopHandoffs() async throws {
+        func marked(_ x:Int, last:Bool = false) -> RTCommand {
+            RTCommand(op:"click", x:x, y:10, callID:"id_\(x)",
+                      dispatch:last ? "independent_last" : "independent")
+        }
+        for mode in ["release","switch","overlap","keyboard","parent_error","late_item","revision",
+                     "ambiguous","all_targets","terminal","claim","alias","second","correct","failed_l1"] {
+            let s = RTSurface(), m = RTModel()
+            m.high = true
+            s.desktop = true
+            s.canPipelineClicks = true
+            var events = [[String:Any]]()
+            func saw(_ kind:String, _ id:Int) -> Bool {
+                events.contains { $0["kind"] as? String == kind && $0["request_id"] as? Int == id }
+            }
+            let runtime = RTRuntime(surface:s,model:m,goal: mode == "alias" ? "" : "test",emit:{ row in
+                events.append(row)
+                if mode == "claim" && row["kind"] as? String == "authorized" && row["request_id"] as? Int == 2 {
+                    s.window = 222
+                }
+            },confirm:{ _,_ in true })
+            try await runtime.start()
+            s.frame(RTFrame(seq:1,scene:1))
+            if mode == "alias" { runtime.updateIntent("点击目标", final:false) }
+            await until { m.calls.count == 1 }
+            let pair = mode == "all_targets" || mode == "release"
+            if pair { m.emit([marked(5)],request:1) }
+            m.emit([marked(48,last:mode != "ambiguous")],request:1)
+            if mode == "alias" { runtime.updateIntent("單擊目标",final:true) }
+            let count = pair ? 2 : 1
+            await until { s.posts.count == count }
+            precondition(m.receipts.isEmpty && s.postedWindows == Array(repeating:101, count:count))
+            let down = CACurrentMediaTime()
+            await until { CACurrentMediaTime() > down }
+            s.frame(RTFrame(seq:2,scene:2))
+            await until { m.calls == [1,2] }
+            if mode == "switch" { s.window = 222 }
+            let x = mode == "overlap" ? 50 : mode == "all_targets" ? 6 : 90
+            let child = mode == "keyboard" ? RTCommand(op:"pressKey",text:"Tab") : marked(x)
+            m.emit([child],request:2)
+            if mode == "second" { m.emit([marked(4)],request:2) }
+            m.finish(request:2)
+            await until { saw("decision",2) }
+            precondition(s.posts.count == count)
+            if pair {
+                s.callbacks[1](true,down)
+                await until { m.receipts == [2] }
+                s.callbacks[1](true,down)
+                precondition(s.posts.count == count)
+            }
+            if mode == "failed_l1" {
+                s.callbacks[0](false,0)
+                await until { s.cancelled }
+                precondition(s.posts.count == 1 && !saw("early_grant",2))
+                continue
+            }
+            s.callbacks[0](true,down)
+            await until { m.receipts.count == count }
+            if ["switch","overlap","keyboard","ambiguous","all_targets"].contains(mode) {
+                m.finish(request:1)
+                await until { saw("reconciled",1) }
+                precondition(!saw("early_grant",2))
+            } else if mode == "claim" {
+                await until { saw("stale",2) }
+                precondition(s.posts.count == 1 && !saw("post",2))
+            } else {
+                await until { s.posts.count == count+1 }
+                precondition(saw("early_grant",2) && !saw("decision",1) && m.prefixes.isEmpty)
+                precondition(s.posts.last == 2 && s.postedWindows.last! == 101)
+                s.callbacks[count](true,CACurrentMediaTime())
+                await until { m.receipts.count == count+1 }
+                if mode == "correct" {
+                    runtime.updateIntent("new goal",final:true)
+                    await until { m.calls.count == 3 }
+                    m.emit([RTCommand(op:"pressKey",text:"Tab")],request:3)
+                    await until { saw("enqueued",3) }
+                    precondition(s.posts.count == 2 && m.prefixes.isEmpty)
+                    m.finish(request:1)
+                    await until { s.posts.count == 3 }
+                    precondition(m.prefixes == [1,1] && saw("reconciled",2))
+                    s.callbacks[2](true,CACurrentMediaTime())
+                } else if mode == "parent_error" || mode == "late_item" || mode == "revision" {
+                    if mode == "revision" {
+                        runtime.updateIntent("new goal",final:true)
+                        await until { m.calls.count == 3 }
+                        m.emit([RTCommand(op:"pressKey",text:"Tab")],request:3)
+                        await until { saw("enqueued",3) }
+                    }
+                    if mode == "late_item" { m.emit([marked(3)],request:1) }
+                    else { m.reject(request:1) }
+                    await until { s.cancelled }
+                    precondition(s.posts.count == count+1 && m.prefixes.isEmpty)
+                } else {
+                    precondition(s.posts.count == count+1)
+                    m.finish(request:1)
+                    await until { saw("reconciled",1) }
+                    if mode == "second" {
+                        await until { s.posts.count == count+2 }
+                        s.callbacks[count+1](true,CACurrentMediaTime())
+                    }
+                    await until { m.prefixes.count == 2 }
+                    precondition(m.prefixes == [count, mode == "second" ? 2 : 1])
+                }
+            }
+            runtime.stop("manual")
+        }
+        print("Desktop independent dispatch, controlled cross-turn handoff and fallback PASS")
+    }
+
     static func main() async throws {
+        try await desktopHandoffs()
         try await conflictAtAuthorization()
         try await races()
         try await concurrencyCases()
