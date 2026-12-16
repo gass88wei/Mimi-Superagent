@@ -38,6 +38,24 @@ class TargetWindow: NSWindow {
   override var canBecomeMain: Bool { true }
 }
 class Board: NSView, SCStreamOutput, SCStreamDelegate {
+  // Pixel-only trials advance on the first click, including a miss.
+  var shapes = [(image:NSImage, mask:Data, witness:CGRect)]()
+  func loadShapes(_ directory: URL) throws {
+    for id in 1...42 {
+      let base = directory.appendingPathComponent(String(id))
+      let mask = try Data(contentsOf:base.appendingPathExtension("bgra"))
+      guard mask.count == 640*640*4, let image = NSImage(contentsOf:base.appendingPathExtension("png")),
+            let index = stride(from:0,to:mask.count,by:4).first(where:{ mask[$0] > 205 })
+      else { throw CocoaError(.fileReadCorruptFile) }
+      // Pick an interior blue pixel for the independent SCStream clock.
+      let point = stride(from:index,to:mask.count,by:4).first { i in
+        i >= 2564 && i+2564 < mask.count &&
+        [-2564,-2556,0,2556,2564].allSatisfy { mask[i+$0] > 205 }
+      } ?? index
+      shapes.append((image,mask,CGRect(x:(point/4)%640,y:point/2560,width:1,height:1)))
+    }
+    turn = 0
+  }
   var overlay: WKWebView?
   var stream: SCStream?
   var requested: Double = 0
@@ -65,7 +83,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     let i = y * CVPixelBufferGetBytesPerRow(image) + x * 4
     guard pix[i] > 205 && pix[i + 1] > 110 && pix[i + 2] < 155 else { return }
     shown = stamp
-    if turn == 1 {
+    if turn == 1 && shapes.isEmpty {
       deadline = stamp + 60
       DispatchQueue.main.asyncAfter(deadline: .now() + max(0, self.deadline - CACurrentMediaTime()))
       { self.finish("complete") }
@@ -155,6 +173,12 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     if finished { return }
     turn += 1
     shown = 0
+    if !shapes.isEmpty {
+      guard turn <= shapes.count else { finish("complete"); return }
+      tile = shapes[turn-1].witness
+      drawTile(turn)
+      return
+    }
     if freeform {
       tile = layout.next(warmup:turn == 0)
       if moving, let window, let area = window.screen?.visibleFrame {
@@ -186,6 +210,12 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
   override func draw(_ dirtyRect: NSRect) {
     NSColor(srgbRed: 0.10, green: 0.12, blue: 0.17, alpha: 1).setFill()
     bounds.fill()
+    if !shapes.isEmpty {
+      if !finished && turn > 0 {
+        shapes[turn-1].image.draw(in:bounds,from:.zero,operation:.copy,fraction:1,respectFlipped:true,hints:nil)
+      }
+      return
+    }
     NSColor(srgbRed: 0.43, green: 0.51, blue: 0.61, alpha: 1).setFill()
     if !freeform {
       for i in 0..<16 {
@@ -206,6 +236,18 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
       return
     }
     let p = convert(event.locationInWindow, from: nil)
+    if !shapes.isEmpty {
+      guard shown > 0, event.timestamp >= shown, bounds.contains(p) else {
+        emit("unscored_input",["turn":turn])
+        return
+      }
+      let blue = shapes[turn-1].mask[(Int(p.y)*640+Int(p.x))*4] > 205
+      if blue { hits += 1 } else { misses += 1 }
+      emit("down",["case":turn, "x":p.x, "y":p.y, "correct":blue,
+                   "shown":shown, "down":now, "input":event.timestamp])
+      next()
+      return
+    }
     let unit = bounds.width / 16
     let col = Int(p.x / unit)
     let row = Int(p.y / unit)
@@ -268,6 +310,10 @@ window.title = "Mimi Visual Reaction"
 let board = Board(frame: NSRect(origin: .zero, size: rect.size))
 board.seed = UInt64(CommandLine.arguments[1])!
 let mode = CommandLine.arguments.dropFirst(2).first
+if mode == "--shapes" {
+  guard CommandLine.arguments.count == 4 else { exit(2) }
+  try board.loadShapes(URL(fileURLWithPath:CommandLine.arguments[3]))
+}
 board.moving = mode == "--moving"
 board.freeform = board.moving || mode == "--fixed"
 board.layout = Layout(seed:board.seed)
@@ -279,7 +325,7 @@ let glass = NSPanel(
   contentRect: NSRect(x: rect.maxX + 48, y: rect.minY, width: 640, height: 640),
   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
 )
-if !board.freeform && CommandLine.arguments.count > 2 && screen.frame.maxX >= rect.maxX + 688 {
+if board.shapes.isEmpty && !board.freeform && CommandLine.arguments.count > 2 && screen.frame.maxX >= rect.maxX + 688 {
   let repo = URL(fileURLWithPath: CommandLine.arguments[2])
   let source = try String(
     contentsOf: repo.appendingPathComponent("frontend/web/shared/optical/sweep05-v45.js"),
