@@ -223,7 +223,7 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             result = await run_trials("placeholder", exe, exe, Path(tmp), [1])
             self.assertEqual(result[0]["error"], "board capture_error")
 
-    async def simulate(self, failure, lease=False, native_tools=False):
+    async def simulate(self, failure, lease=False, native_tools=False, stop=None, complete=True, board_first=False):
         key = "test-only-placeholder"
 
         def process(rows):
@@ -239,7 +239,7 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             proc.terminate.side_effect = proc.stdout.feed_eof
             return proc
 
-        board = process(BOARD)
+        board = process(BOARD if not stop or board_first else BOARD[:-1])
         mimi = process([dict(row, extra=key) for row in ROWS])
         mimi.pid = 72
 
@@ -255,7 +255,18 @@ class Trials(unittest.IsolatedAsyncioTestCase):
                 mimi.stdout.feed_eof()
 
         board.terminate.side_effect = close_target
-        if failure:
+        if stop:
+            mimi.stdout.feed_data(json.dumps(dict(kind="stopped", reason=stop, at=7)).encode() + b"\n")
+            mimi.stdout.feed_eof()
+
+            def finish_board():
+                if not board_first and not board.stdout.at_eof():
+                    if complete:
+                        board.stdout.feed_data(json.dumps(BOARD[-1]).encode() + b"\n")
+                    board.stdout.feed_eof()
+
+            mimi.terminate.side_effect = finish_board
+        elif failure:
             mimi.stdout.feed_data(b"invalid\n")
         exe = Path(sys.executable)
         with (
@@ -290,6 +301,28 @@ class Trials(unittest.IsolatedAsyncioTestCase):
                 proc.terminate.assert_called_once()
             for path in Path(tmp).glob("round-1/*"):
                 self.assertNotIn(key, path.read_text())
+
+            return results[0]
+
+    async def test_passive_completion(self):
+        for reason in ("feedback_unknown", "model_failed", "done"):
+            result = await self.simulate(True, stop=reason)
+            self.assertEqual(result["reason"], reason)
+            self.assertEqual(result["active_seconds"], 4)
+            self.assertEqual(result["hits_per_second"], 1 / 60)
+            self.assertEqual(result["p95_ms"], 1000)
+            self.assertEqual(result["misses"], 1)
+            self.assertEqual(result["unfinished"], 1)
+        late = await self.simulate(True, stop="done", board_first=True)
+        self.assertEqual(late["active_seconds"], 4)
+        self.assertEqual(late["reason"], "done")
+        missing = await self.simulate(True, stop="done", complete=False)
+        self.assertEqual(missing["error"], "runtime ended early done: board early EOF")
+        self.assertNotIn("hits", missing)
+        for reason in ("takeover", "post_failed"):
+            result = await self.simulate(True, stop=reason)
+            self.assertIn(reason, result["error"])
+            self.assertNotIn("hits", result)
 
     async def test_lease(self):
         await self.simulate(False, lease=True)

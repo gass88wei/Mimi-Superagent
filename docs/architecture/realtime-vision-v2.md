@@ -1,6 +1,6 @@
 # Mimi 原生实时视觉 V2
 
-目标是在同一练习靶上拆分采集、编码、请求、点击与可见反馈的耗时。范围限于绑定的单个 macOS 窗口和点击。PR37 基线固定为 `6cafb73`。下述配置和排程不证明真机提速、模型兼容或发布验收。
+目标是在同一练习靶上拆分采集、编码、请求、点击与可见反馈的耗时。操作限于绑定的单个 macOS 窗口。PR37 基线固定为 `6cafb73`。下述配置和排程不证明真机提速、模型兼容或发布验收。
 
 ## 本机使用
 
@@ -20,7 +20,13 @@ open "$work/Mimi.app"
 1. 按系统提示允许录屏和辅助功能。在 Mimi 菜单选「实时操作」，选无敏感内容的窗口、画面档位，输入目标。保持目标窗口在其应用最前方。
 2. 默认勾选「钥匙串记住 2 小时」。开始时，新密钥会存入当前用户的登录钥匙串。保持勾选并留空可复用，复用不续期。取消勾选后，输入的密钥仅本次使用，已存项仍保留。点「忘记」可删除已存项。
    每次读取都会检查有效期，过期后需重新输入。应用运行期间会安排定时清理。若在应用退出后到期，下次读取时才会删除过期项。
-3. 核对画面上传与点击授权后点「开始」。默认最多一次，连续文字模式最多 30 秒、10 次。手动输入或从菜单接管，恢复需重新授权。已投递的点击无法撤回。
+3. 核对画面上传与操作授权后点「开始」。默认最多一次，连续文字模式最多 30 秒、10 次。用户手动输入或从菜单接管时立即停止，剩余动作不再执行，恢复需重新授权。已投递的操作无法撤回。
+
+普通 GUI 默认启用 Chat 工具调用，支持单击、双击、右击、滚动、拖动、移动指针、输入文字和按键。模型可用 `done` 或 `stop` 结束任务。流式响应以 `finish_reason=tool_calls` 结束后才处理动作。
+
+`run_code` 是工具名，不是 API 端点。参数为 `code` 和简短说明 `description`。Mimi 只解析绑定窗口上的顺序调用，例如 `await window.click([120,80]); await window.typeText("示例");`。不支持分支、循环或任意脚本，不使用 `eval`，也未集成完整 PTC 引擎。
+
+接口参考 DeepSeek Harness 固定版本的 [CUA 指引](https://github.com/deepseek-ai/deepseek-harness/blob/d87fa15ef2c744cab21b4684eb7bd3d882c36a39/packages/computer-use/cua/src/guidance.ts)、[PTC 注册表](https://github.com/deepseek-ai/deepseek-harness/blob/d87fa15ef2c744cab21b4684eb7bd3d882c36a39/packages/core/tool-registry-ptc/README.md)和 [DeepSeek 工具调用指南](https://api-docs.deepseek.com/guides/tool_calls/)。
 
 「启动默认」沿用进程环境。快速、均衡、精细分别选 full JPEG 544、full PNG 640、full PNG 原尺寸，自适应选 adaptive PNG 640。档位只覆盖 POLICY、FORMAT、EDGE。
 
@@ -69,6 +75,12 @@ swiftc -module-cache-path "$d/cache" -swift-version 5 -target arm64-apple-macos1
 ```sh
 python3 -m tools.realtime.native_trials --app "$app" --target "$target" --out "$work/native" --seeds 11 --key-lease
 python3 -m tools.realtime.vision_matrix --arm BUFFER=copy --arm BUFFER=pool --execute --app "$app" --target "$target" --out "$work/matrix" --key-lease
+```
+
+冻结的 A/B/C/D 仅用点击协议做基准测试。要在同一练习靶上对照 GUI 工具模式，保持种子和画面配置一致，单独运行以下付费试验。输出独立保存，不计入四臂结果。
+
+```sh
+python3 -m tools.realtime.native_trials --app "$app" --target "$target" --out "$work/native-tools" --seeds 11 --key-lease --native-tools
 ```
 
 | 配对臂 | 设计 |

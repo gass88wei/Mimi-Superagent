@@ -495,6 +495,7 @@ def metrics(board, runtime):
             samples["l2_visible_to_down"].append((row["down"] - row["shown"]) * 1000)
     return dict(
         score,
+        hits_per_second=score["hits"] / 60,
         l1_ok=len(posts) - missing - failed,
         l3_observed=len(observed),
         posted_actions=len(posts),
@@ -631,6 +632,20 @@ def validate_key(key, key_lease):
         raise ValueError("expected one key")
 
 
+def early_stop(board, runtime):
+    stops = [r for r in runtime if r["kind"] == "stopped"]
+    if any(r["reason"] == "takeover" for r in stops):
+        raise RoundFailure("takeover")
+    start = next((r.get("shown") for r in board
+                  if r["kind"] == "visible" and r["turn"] == 1), None)
+    if len(stops) == 1 and start is not None:
+        stop = stops[0]
+        if (stop["reason"] in {"feedback_unknown", "model_failed", "done"}
+                and start <= stop["at"] < start + 60):
+            return stop
+    return None
+
+
 async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=False, native_tools=False):
     validate_key(key, key_lease)
     env = dict(os.environ)
@@ -736,28 +751,41 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
                 reason = next(
                     (r["reason"] for r in runtime if r["kind"] == "stopped"), "unknown"
                 )
-                raise RoundFailure("runtime ended early " + reason)
+                if early_stop(board, runtime) is None:
+                    raise RoundFailure("runtime ended early " + reason)
+                # Runtime EOF came first. Leave only the independent scorer alive.
+                observer.cancel()
+                await shutdown(mimi)
+                processes.remove(mimi)
+                try:
+                    await scored
+                except RoundFailure as exc:
+                    raise RoundFailure(f"runtime ended early {reason}: {exc}") from None
             observer.cancel()
             # End the target's post-score grace period so Mimi sees target exit
             # before the drain budget starts. Keep reading past stopped to EOF.
             await shutdown(target_proc)
             processes.remove(target_proc)
-            await asyncio.wait([logged], timeout=5)
-            await shutdown(mimi)
-            processes.remove(mimi)
+            if mimi in processes:
+                await asyncio.wait([logged], timeout=5)
+                await shutdown(mimi)
+                processes.remove(mimi)
             await logged
             reason = next(
                 (r["reason"] for r in runtime if r["kind"] == "stopped"), "unknown"
             )
-            if any(r.get("reason") == "takeover" for r in runtime):
-                raise RoundFailure("takeover")
-            if any(
+            stop = early_stop(board, runtime)
+            if stop is None and any(
                 r["kind"] == "stopped" and r["at"] < board[-1]["deadline"]
                 for r in runtime
             ):
                 raise RoundFailure("premature stop " + reason)
             result = metrics(board, runtime)
             result["process"] = process_metrics(usage, board[-1]["deadline"])
+            if stop is not None and stop["at"] < board[-1]["deadline"]:
+                result.update(status="FAIL", error="runtime ended early " + reason,
+                              reason=reason, active_seconds=stop["at"] - (board[-1]["deadline"] - 60))
+                return result
             if not result["scored_requests"] or not result["l1_ok"]:
                 raise RoundFailure("no native click evidence")
             if not result["l2_hits"]:
