@@ -1,5 +1,5 @@
 aiohttp>=3.12,<4
-httpx==0.28.1
+httpx[socks]==0.28.1
 numpy>=1.26,<3
 Pillow>=11,<14
 soxr>=1,<2
