@@ -1,0 +1,138 @@
+// Production Runtime -> HighLoop -> Model -> Ingress + URLSession. Only the
+// provider and physical surface are replaced. No API key, GUI or network I/O.
+import Foundation
+import QuartzCore
+
+@available(macOS 14, *)
+private final class HeldResponse: URLProtocol {
+    static let requests = AsyncStream<HeldResponse>.makeStream()
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        precondition(request.url?.path == "/responses")
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: 200, httpVersion: nil,
+            headerFields: ["Content-Type": "text/event-stream"])!
+        client!.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        Self.requests.continuation.yield(self)
+    }
+
+    private var items = [[String: Any]]()
+    private func send(_ event: [String: Any]) {
+        let data = try! JSONSerialization.data(withJSONObject: event)
+        client!.urlProtocol(self, didLoad: Data("data: ".utf8) + data + Data("\n\n".utf8))
+    }
+    func click(_ x: Int) {
+        let item: [String: Any] = [
+            "type": "function_call", "name": "click",
+            "call_id": "id_\(x)", "arguments": "{\"x\":\(x),\"y\":16}",
+        ]
+        send(["type": "response.output_item.done", "output_index": items.count, "item": item])
+        items.append(item)
+    }
+    func complete() {
+        send([
+            "type": "response.completed", "response": ["output": items, "status": "completed"] as [String: Any],
+        ])
+        client!.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@available(macOS 14, *)
+@MainActor private final class RecordedSurface: RTInputSurface {
+    let canPipelineClicks = false
+    private let binding = UUID()
+    private var onFrame: ((RTFrame) -> Void)?
+    var posts = [Int]()
+    var callbacks = [(Bool, Double) -> Void]()
+    func invalidatePending() {}
+    func keyboardGuard() -> @MainActor () -> Bool { { true } }
+    func start(onFrame: @escaping (RTFrame) -> Void, onStop: @escaping (String) -> Void) async throws {
+        self.onFrame = onFrame
+    }
+    func show(_ seq: Int) {
+        let now = CACurrentMediaTime()
+        onFrame?(
+            .fixture(
+                seq: seq, shown: now, width: 128, height: 64, binding: binding, stride: 512,
+                pixels: Data(repeating: UInt8(seq * 40), count: 512 * 64)))
+    }
+    func post(
+        command: RTCommand, source: RTFrame, focusGuard: (@MainActor () -> Bool)?,
+        motion: @escaping @MainActor (Double, Double, String, Double) -> Void,
+        completion: @escaping (Bool, Double) -> Void
+    ) throws {
+        posts.append(command.x)
+        callbacks.append(completion)
+    }
+    func post(x: Int, y: Int, source: RTFrame, completion: @escaping (Bool, Double) -> Void) throws {
+        fatalError("High fell through to legacy")
+    }
+    func snapshot() async throws -> Int? { fatalError("no snapshot requested for desktop") }
+    func cancel() {}
+    func stop() { onFrame = nil }
+}
+
+@available(macOS 14, *)
+@main @MainActor struct PipelineTests {
+    static func until(_ satisfied: () -> Bool, line: UInt = #line) async {
+        let limit = CACurrentMediaTime() + 4
+        while !satisfied() {
+            precondition(CACurrentMediaTime() < limit, "held-event deadlock", line: line)
+            await Task.yield()
+        }
+    }
+
+    static func main() async throws {
+        let watchdog = Task.detached {
+            try await Task.sleep(for: .seconds(10))
+            fatalError("transport did not dispatch while predecessor held")
+        }
+        defer { watchdog.cancel() }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HeldResponse.self]
+        let surface = RecordedSurface()
+        let model = RTModel(key: "fixture", environment: [:], configuration: config, toolsEnabled: true)
+        var rows = [[String: Any]]()
+        var requests = HeldResponse.requests.stream.makeAsyncIterator()
+        let session = RTRuntime(
+            surface: surface, model: model, goal: "test", emit: { rows.append($0) },
+            confirm: { _, _ in true })
+        try await session.start()
+        surface.show(1)
+        let parent = await requests.next()!
+        parent.click(20)
+        await until { surface.posts == [20] }
+        let down = CACurrentMediaTime()
+        await until { CACurrentMediaTime() > down }
+        surface.show(2)
+        // The only way to open either gate is to reach the second HTTP handler.
+        let child = await requests.next()!
+        child.click(80)
+        child.complete()
+        func has(_ kind: String, _ id: Int) -> Bool {
+            rows.contains { $0["kind"] as? String == kind && $0["request_id"] as? Int == id }
+        }
+        await until { has("decision", 2) && has("network", 2) }
+        precondition(has("enqueued", 2) && surface.posts == [20] && !has("decision", 1))
+        surface.callbacks[0](true, down)
+        await until { has("receipt", 1) }
+        precondition(surface.posts == [20] && !has("promoted", 2))
+        parent.complete()
+        await until { surface.posts == [20, 80] && has("network", 1) }
+        precondition(has("reconciled", 1) && has("promoted", 2))
+        surface.callbacks[1](true, CACurrentMediaTime())
+        await until { has("reconciled", 2) }
+        session.stop("manual")
+        precondition(!has("turn_failed", 1) && !has("turn_failed", 2))
+        if let path = ProcessInfo.processInfo.environment["MIMI_OFFLINE_TRACE"] {
+            let trace = try JSONSerialization.data(withJSONObject: rows, options: .sortedKeys)
+            try trace.write(to: URL(fileURLWithPath: path), options: .withoutOverwriting)
+        }
+        print(
+            "Pipeline PASS: second URLSession response delivered before first receipt and completion; ordered authority preserved"
+        )
+    }
+}

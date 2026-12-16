@@ -1,4 +1,4 @@
-// Compile with Runtime.swift alone, excluding production Surface and Model.
+// Use run.sh. The Runtime suite links the production schedulers against controlled I/O ports.
 import Foundation
 import QuartzCore
 
@@ -33,12 +33,19 @@ struct RTDecision: Sendable {
 @MainActor final class RTModel {
     var high = false, onDemand = false, gridOnly = false
     func stopReason(_ error: Error) -> String { "model_failed" }
-    private(set) var items: AsyncThrowingStream<[RTCommand], Error>.Continuation?
-    private var commands: [RTCommand] = []
-    func yieldCommands(_ batch: [RTCommand]) {
-        commands += batch
-        items?.yield(batch)
+    typealias Sink = AsyncThrowingStream<[RTCommand], Error>.Continuation
+    private var channels = [Int:Sink]()
+    private var commands = [Int:[RTCommand]]()
+    var observations = [Int:String]()
+    private var current = 0
+    var items: Sink? { channels[current] }
+    func yieldCommands(_ batch: [RTCommand]) { emit(batch,request:current) }
+    func emit(_ batch: [RTCommand], request: Int) {
+        commands[request,default:[]] += batch
+        channels[request]?.yield(batch)
     }
+    func finish(request: Int) { channels[request]?.finish() }
+    func reject(request: Int) { channels[request]?.finish(throwing:URLError(.badServerResponse)) }
     func resetContext() {}
     var receipts = [Int]()
     func noteReceipt(request: Int, action: Int, command: RTCommand, ok: Bool, down: Double) {
@@ -48,15 +55,15 @@ struct RTDecision: Sendable {
         precondition(completed <= result.commands.count)
         prefixes.append(completed)
     }
-    func flow(goal: String, frame: RTFrame, requestID: Int,
-              sink: AsyncThrowingStream<[RTCommand], Error>.Continuation) async throws -> RTDecision {
-        items = sink
-        commands = []
+    func flow(goal: String, frame: RTFrame, requestID: Int, observation: String?, sink: Sink) async throws -> RTDecision {
+        current = requestID
+        observations[requestID] = observation
+        channels[requestID] = sink
         calls.append(frame.seq)
         let (signal, end) = AsyncStream<Void>.makeStream()
         sink.onTermination = { _ in end.finish() }
         for await _ in signal {}
-        return RTDecision(op:"tools",x:0,y:0,timings:[:],commands:commands)
+        return RTDecision(op:"tools",x:0,y:0,timings:[:],commands:commands[requestID] ?? [])
     }
     var network: ((Int, [String: Double]) -> Void)?
     func setNetworkSink(_ sink: @escaping (Int, [String: Double]) -> Void) {
@@ -103,16 +110,23 @@ struct RTDecision: Sendable {
     var callbacks = [(Bool, Double) -> Void]()
     var cancelled = false
     func start(onFrame: @escaping (RTFrame) -> Void, onStop: @escaping (String) -> Void) async throws {
-        frame = onFrame
+        frame = { [weak self] value in self?.lastSeq = value.seq; onFrame(value) }
         takeover = onStop
     }
     var invalidations = 0
     func invalidatePending() { invalidations += 1 }
-    func bindKeyboardTarget() {}
-    func sameKeyboardTarget() -> Bool { true }
-    func snapshot() async throws {}
+    var focusOK = true
+    var canPipelineClicks = false
+    var onSnapshot: (() -> Void)?
+    func keyboardGuard() -> @MainActor () -> Bool { { self.focusOK } }
+    private var lastSeq: Int?
+    func snapshot() async throws -> Int? {
+        guard let onSnapshot else { return nil }
+        onSnapshot()
+        return lastSeq
+    }
     var native = [String]()
-    func post(command: RTCommand, source: RTFrame, motion: @escaping @MainActor (Double, Double, String, Double) -> Void,
+    func post(command: RTCommand, source: RTFrame, focusGuard: (@MainActor () -> Bool)? = nil, motion: @escaping @MainActor (Double, Double, String, Double) -> Void,
               completion: @escaping (Bool, Double) -> Void) throws {
         native.append(command.op)
         try post(x: command.x, y: command.y, source: source, completion: completion)
@@ -251,7 +265,126 @@ struct RTDecision: Sendable {
         precondition(reason == "model_failed" && s.posts.count == 1)
     }
 
+    static func races() async throws {
+        let click = RTCommand(op:"click", x:5, y:5, callID:"first")
+        for mode in ["abandon", "partial", "ondemand", "no_change", "revert", "burst", "revision", "focus", "late", "error"] {
+            let s = RTSurface(), m = RTModel()
+            m.high = true
+            m.gridOnly = mode == "no_change" || mode == "ondemand"
+            m.onDemand = mode == "ondemand"
+            var events = [[String:Any]]()
+            var held: CheckedContinuation<Bool,Never>?
+            var drained = false
+            func seen(_ kind:String) -> Bool { events.contains { $0["kind"] as? String == kind } }
+            let runtime = RTRuntime(surface:s,model:m,goal:"test",emit:{events.append($0)},confirm:{_,_ in
+                if mode == "abandon" { return await withCheckedContinuation { held = $0 } }
+                return true
+            }, drained:{ drained = true })
+            try await runtime.start()
+            s.frame(RTFrame(seq:1,scene:1))
+            await until { m.calls == [1] }
+            m.emit([click],request:1)
+            await until { seen("enqueued") }
+            if mode == "abandon" {
+                await until { held != nil }
+                runtime.stop("manual")
+                held!.resume(returning:true)
+                m.finish(request:1)
+                await Task.yield()
+                precondition(s.posts.isEmpty)
+                continue
+            }
+            if mode == "ondemand" {
+                s.frame(RTFrame(seq:2,scene:1))
+                await until { m.offered.last == 2 }
+                precondition(s.posts.isEmpty)
+                m.finish(request:1)
+            }
+            await until { s.callbacks.count == 1 }
+            let down = CACurrentMediaTime()
+            switch mode {
+            case "late":
+                runtime.stop("manual")
+                m.network?(1, ["request_id":1])
+                await until { seen("network") }
+                precondition(!drained)
+                s.callbacks[0](true,down)
+                await until { drained && seen("receipt") }
+                precondition(m.receipts == [1] && s.posts.count == 1)
+            case "revision":
+                runtime.updateIntent("corrected goal",final:true)
+                await until { m.calls.count == 2 }
+                m.emit([click],request:2)
+                m.finish(request:2)
+                s.callbacks[0](true,down)
+                await until { seen("stale") }
+                precondition(s.posts == [1] && m.receipts == [1])
+            case "partial":
+                runtime.updateIntent("new",final:true)
+                await until { m.calls.count == 2 }
+                m.emit([RTCommand(op:"move",x:20,y:30)],request:2)
+                s.callbacks[0](false,down)
+                await until { s.cancelled }
+                precondition(s.posts == [1] && events.contains { $0["reason"] as? String == "partial_input" })
+            case "no_change":
+                s.onSnapshot = { s.frame(RTFrame(seq:2,scene:1)) }
+                m.emit([RTCommand(op:"done",callID:"end")],request:1)
+                m.finish(request:1)
+                s.callbacks[0](true,down)
+                await until { m.calls == [1,2] }
+                precondition(m.observations[2]?.contains("(5,5)") == true)
+                s.onSnapshot = { s.frame(RTFrame(seq:3,scene:1)) }
+                m.emit([click],request:2)
+                m.finish(request:2)
+                await until { m.calls == [1,2,3] }
+                precondition(m.observations[3]?.contains("withheld") == true && s.posts == [1])
+                m.emit([click],request:3)
+                m.finish(request:3)
+                await until { seen("grid_unresolved") }
+                precondition(s.posts == [1] && !s.cancelled)
+            case "revert", "burst", "error":
+                s.frame(RTFrame(seq:2,scene:2))
+                await until { m.calls == [1,2] }
+                m.emit([RTCommand(op:"move",x:20,y:30)],request:2)
+                m.finish(request:2)
+                await until { events.contains { $0["kind"] as? String == "decision" && $0["request_id"] as? Int == 2 } }
+                if mode != "error" {
+                    s.frame(RTFrame(seq:3,scene:3))
+                    if mode != "burst" { await until { seen("cancellation") } }
+                    s.frame(RTFrame(seq:4,scene:2))
+                    await until { m.offered.last == 4 }
+                    s.callbacks[0](true,down)
+                    m.finish(request:1)
+                    await until { m.calls.count == 3 }
+                    precondition(m.calls.last == 4 && !seen("promoted"))
+                } else {
+                    m.reject(request:1)
+                    await until { s.cancelled }
+                    s.callbacks[0](true,down)
+                    await until { m.receipts == [1] }
+                }
+                precondition(s.posts == [1])
+            case "focus":
+                s.focusOK = false
+                m.emit([RTCommand(op:"typeText",text:"x")],request:1)
+                m.finish(request:1)
+                s.callbacks[0](true,down)
+                await until { seen("stale") }
+                precondition(s.posts == [1])
+            default:
+                s.callbacks[0](true,down)
+                await until { m.prefixes == [1] }
+                precondition(m.calls == [1])
+            }
+            runtime.stop("manual")
+        }
+        print("Cancellation, focus, partial input, stale successor, silent miss and late L1 PASS")
+    }
+
     static func main() async throws {
+        try await races()
+        try await concurrencyCases()
+        print("Independent scheduler cases PASS")
         try await interruptedResponse()
         try await continuousGrid()
         try await streamedScheduling()

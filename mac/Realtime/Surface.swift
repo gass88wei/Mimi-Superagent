@@ -332,7 +332,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       try lock.withLock {
         guard !closed else { throw SurfaceError.inactive }
         bounds = rect
-        if onDemand { snapshotSource = (filter, config) }
+        if onDemand || gridOnly { snapshotSource = (filter, config) }
         stream = session
       }
       if onDemand { try await snapshot() }
@@ -363,14 +363,24 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
 
   func invalidatePending() { lock.withLock { generation += 1 } }
 
-  func snapshot() async throws {
+  @discardableResult func snapshot() async throws -> Int? {
     guard let (filter, config) = lock.withLock({ snapshotSource }) else { throw SurfaceError.inactive }
+    let requested = CACurrentMediaTime()
     let sample = try await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config)
     try Task.checkCancellation()
     guard let image = sample.imageBuffer else { throw SurfaceError.encoding }
     let now = CACurrentMediaTime()
     let shown = Self.displayTime(sample) ?? now
-    guard accept(image, shown: shown, received: now) else { throw SurfaceError.encoding }
+    // The stream and an independent post-click observation share one
+    // sequence allocator. Never regress to an older pixel buffer.
+    return try capture.sync {
+      if let previous = lock.withLock({ latest }), previous.shown > shown {
+        if previous.received >= requested { return previous.seq }
+        throw SurfaceError.encoding
+      }
+      guard accept(image, shown: shown, received: now, explicit: true) else { throw SurfaceError.encoding }
+      return lock.withLock { latest?.seq }
+    }
   }
 
   func cancel() { finish(nil) }
@@ -419,7 +429,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     _ = accept(image, shown: shown, received: received)
   }
 
-  private func accept(_ image: CVPixelBuffer, shown: Double, received: Double) -> Bool {
+  private func accept(_ image: CVPixelBuffer, shown: Double, received: Double, explicit: Bool = false) -> Bool {
     guard let mode else { return false }
     let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
     let stride = CVPixelBufferGetBytesPerRow(image)
@@ -430,7 +440,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     guard shown >= (previous?.shown ?? 0) else { return false }
     let frame = RTFrame(seq: (previous?.seq ?? 0) + 1, shown: shown, received: received,
       width: width, height: height, binding: binding, stride: stride, pixels: data)
-    guard onDemand || mode.deliver(frame, after: previous) else { return false }
+    guard explicit || onDemand || mode.deliver(frame, after: previous) else { return false }
     lock.lock()
     guard !closed else { lock.unlock(); return false }
     latest = frame
@@ -569,20 +579,20 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
 
   // A blinking cursor or a clock tick should not invalidate keyboard input.
   // Bind the recipient when choosing the observation, then compare AX identity.
-  @MainActor private var observedFocus: AXUIElement?
+  // Only the bound-window plain-click path posts down/up synchronously.
+  var canPipelineClicks: Bool { displayID == nil && !gridOnly }
 
-  @MainActor func bindKeyboardTarget() {
+  @MainActor func keyboardGuard() -> @MainActor () -> Bool {
     let rect = lock.withLock { bounds }
-    observedFocus = focused(rect)
-  }
-
-  @MainActor func sameKeyboardTarget() -> Bool {
-    let rect = lock.withLock { bounds }
-    guard let observedFocus, let current = focused(rect) else { return false }
-    return CFEqual(observedFocus, current)
+    let initial = focused(rect)
+    return { [weak self] in
+      guard let self, let initial, let current = self.focused(rect) else { return false }
+      return CFEqual(initial, current)
+    }
   }
 
   func post(command c: RTCommand, source: RTFrame,
+            focusGuard: (@MainActor () -> Bool)? = nil,
             motion: @escaping @MainActor (Double, Double, String, Double) -> Void = { _,_,_,_ in },
             completion: @escaping (Bool, Double) -> Void) throws {
     if displayID == nil && c.op == "click" && c.modifiers.isEmpty {
@@ -722,7 +732,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       var first = 0.0
       @MainActor func deliver(_ index: Int) {
         if keyboard {
-          guard let focus, let current = self.focused(rect), CFEqual(focus, current)
+          guard focusGuard?() ?? true, let focus, let current = self.focused(rect), CFEqual(focus, current)
           else { completion(false, first); return }
         }
         for p in start == end ? [start] : [start,end] {

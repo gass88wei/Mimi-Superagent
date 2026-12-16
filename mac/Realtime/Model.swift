@@ -494,8 +494,11 @@ private final class RTResponse: NSObject, URLSessionDataDelegate, @unchecked Sen
         if times["body_start"] == nil { times["body_start"] = CACurrentMediaTime() }
         do {
             guard let (op, x, y) = try stream.feed(data) else { return }
+            // High must reject contradictory records already buffered behind
+            // completed before resuming the owner's success continuation.
+            if stream.items != nil { _ = try stream.feed(Data()) }
             resolve(op, x, y)
-            _ = try stream.feed(Data())
+            if stream.items == nil { _ = try stream.feed(Data()) }
         } catch {
             times["invalid_stream"] = 1
             fail(RTModelError.invalidStream)
@@ -557,17 +560,16 @@ final class RTModel: @unchecked Sendable {
         let callID, operation: String
         let partial: Bool
     }
-    private var pendingEffects = [Int: [Effect]]()
-    private var lastEffectID = 0
+    private var pendingEffects = [Int: [Int:Effect]]()
+    private var seenActions = Set<Int>()
     private var sessionEffects = [String:Int]()
     private var carriedEffects = [String:Int]()
 
     func noteReceipt(request: Int, action: Int, command: RTCommand, ok: Bool, down: Double) {
         lock.withLock {
-            guard !cancelled, action > lastEffectID, ok || down > 0 else { return }
-            lastEffectID = action
+            guard !cancelled, ok || down > 0, seenActions.insert(action).inserted else { return }
             let effect = Effect(id: action, callID: command.callID, operation: command.op, partial: !ok)
-            pendingEffects[request, default: []].append(effect)
+            pendingEffects[request, default: [:]][action] = effect
             let label = ok ? command.op : "partial " + command.op
             sessionEffects[label, default: 0] += 1
         }
@@ -637,6 +639,7 @@ final class RTModel: @unchecked Sendable {
             history = []
             turns.removeAll()
             pendingEffects.removeAll()
+            seenActions.removeAll()
             sessionEffects.removeAll()
             carriedEffects.removeAll()
             ingress.cancel()
@@ -690,7 +693,7 @@ final class RTModel: @unchecked Sendable {
     }
 
     func makeRequest(goal: String, width: Int, height: Int, images: [RTVisionImage],
-                     lastClick: [Int], wire: RTWire) throws -> URLRequest {
+                     lastClick: [Int], wire: RTWire, observation: String? = nil) throws -> URLRequest {
         guard let first = images.first, lastClick.isEmpty || lastClick.count == 2 else { throw RTModelError.rejected }
         if !high && toolsEnabled && (wire.responses || wire.legacy37 || !wire.streaming || wire.tokens != 256) {
             throw RTModelError.rejected
@@ -703,7 +706,7 @@ final class RTModel: @unchecked Sendable {
         request.setValue(wire.legacy37 ? "*/*" : wire.streaming ? "text/event-stream" : "application/json", forHTTPHeaderField: "Accept")
         if high {
             guard wire.responses, wire.streaming, images.count == 1 else { throw RTModelError.rejected }
-            request.httpBody = try highBody(goal: goal, image: first, detail: wire.detail)
+            request.httpBody = try highBody(goal: goal, image: first, detail: wire.detail, observation: observation)
             return request
         }
         if wire.legacy37 {
@@ -770,10 +773,10 @@ final class RTModel: @unchecked Sendable {
 
     // The network producer may finish while the actor is still posting an earlier
     // item. Only the actor commits a completed turn and its actual L1 receipts.
-    func flow(goal: String, frame: RTFrame, requestID: Int,
+    func flow(goal: String, frame: RTFrame, requestID: Int, observation: String? = nil,
               sink: AsyncThrowingStream<[RTCommand], Error>.Continuation) async throws -> RTDecision {
         do {
-            let result = try await decide(goal: goal, frame: frame, requestID: requestID,
+            let result = try await decide(goal: goal, frame: frame, requestID: requestID, observation: observation,
                                           deliver: { sink.yield($0) })
             if onDemand && !result.commands.isEmpty { sink.yield(result.commands) }
             sink.finish()
@@ -821,7 +824,7 @@ final class RTModel: @unchecked Sendable {
         }
         try lock.withLock {
             guard !cancelled else { throw CancellationError() }
-            let receipts = pendingEffects[request] ?? []
+            let receipts = (pendingEffects[request] ?? [:]).values.sorted { $0.id < $1.id }
             guard receipts.count == completed else { throw RTModelError.invalidStream }
             for (receipt, command) in zip(receipts, result.commands.prefix(completed)) {
                 guard !receipt.partial, receipt.callID == command.callID, receipt.operation == command.op
@@ -832,7 +835,7 @@ final class RTModel: @unchecked Sendable {
         }
     }
 
-    private func highBody(goal: String, image: RTVisionImage, detail: String) throws -> Data {
+    private func highBody(goal: String, image: RTVisionImage, detail: String, observation: String?) throws -> Data {
         let scope = desktop ? "selected desktop" : "bound window"
         let prompt: String
         if gridOnly {
@@ -864,19 +867,19 @@ final class RTModel: @unchecked Sendable {
             return tool
         }
         let (history, prior, outstanding) = lock.withLock {
-            (turns, carriedEffects, pendingEffects.values.flatMap { $0 }.sorted { $0.id < $1.id })
+            (turns, carriedEffects, pendingEffects.values.flatMap { $0.values }.sorted { $0.id < $1.id })
         }
         var task = goal
         if !prior.isEmpty || !outstanding.isEmpty {
             var summary = prior.keys.sorted().map { "\($0) x\(prior[$0]!)" }
             summary += outstanding.map { "\($0.operation) #\($0.id)" + ($0.partial ? " (partial)" : "") }
-            task += "\nAlready posted before correction, effects unverified: " + summary.joined(separator: ", ")
+            task += "\nEarlier input was posted, effects unverified: " + summary.joined(separator: ", ")
                 + ". Check the current screen. Do not replay these automatically."
         }
         var input: [[String:Any]] = [["role":"user", "content":task]]
         input += history.flatMap { $0 }
         let parts: [[String:Any]] = [
-            ["type":"input_text", "text":"Latest image \(image.width)x\(image.height) px."],
+            ["type":"input_text", "text":"Latest image \(image.width)x\(image.height) px." + (observation.map { " " + $0 } ?? "")],
             ["type":"input_image","image_url":"data:" + image.mime + ";base64," + image.base64,"detail":detail]
         ]
         if let last = input.last, last["type"] as? String == "function_call_output",
@@ -895,7 +898,7 @@ final class RTModel: @unchecked Sendable {
     }
 
     func decide(goal: String, frame: RTFrame, requestID: Int = 0, lastClick: [Int] = [],
-                deliver: (([RTCommand]) -> Void)? = nil) async throws -> RTDecision {
+                observation: String? = nil, deliver: (([RTCommand]) -> Void)? = nil) async throws -> RTDecision {
         // Preparations cancelled before URLSession starts have no delegate.
         // Retire their telemetry entries even during long streams of ASR edits.
         var delegated = false
@@ -912,7 +915,7 @@ final class RTModel: @unchecked Sendable {
         try check()
         guard let image = prepared.images.first else { throw RTModelError.rejected }
         let request = try makeRequest(goal: goal, width: frame.width, height: frame.height,
-                                      images: prepared.images, lastClick: lastClick, wire: wire)
+                                      images: prepared.images, lastClick: lastClick, wire: wire, observation: observation)
         var times = prepared.timings
         times["build_end"] = CACurrentMediaTime()
         times["request_id"] = Double(requestID)

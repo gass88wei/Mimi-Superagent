@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-from .native_trials import clean, metrics, observe, process_metrics, run_trials
+from .native_trials import clean, concurrency_evidence, metrics, observe, process_metrics, run_trials
 
 BOARD = [
     {"kind": "ready", "at": 0, "pid": 33, "window": 44},
@@ -52,6 +52,40 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         result = metrics(BOARD, rows)
         self.assertEqual(result["scored_requests"], 2)
         self.assertEqual(result["cache_hit_rate"], 0.75)
+
+    def test_reject_serial_or_unsafe_trace(self):
+        normal = [
+            dict(kind="post", request_id=1, action_id=1, at=1, ordinal=0),
+            dict(kind="frame", seq=8, shown=2, at=2),
+            dict(kind="request_started", seq=8, request_id=2, predecessor=1, at=2.1),
+            dict(kind="enqueued", request_id=1, ordinal=1, at=2.2),
+            dict(kind="network", request_id=2, request=2.3, upload_end=2.7, at=3),
+            dict(kind="receipt", request_id=1, action_id=1, ok=True, down=1.5, at=4),
+            dict(kind="network", request_id=1, parsed=5, request=0.5, at=6),
+            dict(kind="reconciled", request_id=1, at=5.2),
+            dict(kind="promoted", request_id=2, predecessor=1, at=5.3),
+            dict(kind="post", request_id=2, action_id=2, at=5.4),
+        ]
+        def check(*rows):
+            return concurrency_evidence(list(map(clean, rows)))
+        stats = check(*normal)
+        self.assertEqual(stats["admitted_during_l1"], 1)
+        self.assertEqual(stats["successor_sends_before_both"], 1)
+        self.assertEqual(stats["overlap"], "OBSERVED")
+        serial = normal.copy()
+        serial[4] = dict(serial[4], request=5.3, upload_end=5.8, at=7)
+        self.assertEqual(check(*serial)["overlap"], "NOT_OBSERVED")
+        self.assertEqual(check(*normal[:4], *normal[5:])["overlap"], "UNVERIFIED")
+        queued = normal.copy()
+        queued[4] = dict(queued[4], upload_end=6, at=7)
+        self.assertEqual(check(*queued)["overlap"], "NOT_OBSERVED")
+        self.assertEqual(check(*queued)["successor_dispatches_before_both"], 1)
+        del queued[4]["upload_end"]
+        self.assertEqual(check(*queued)["overlap"], "UNVERIFIED")
+        early = normal[:-1] + [dict(normal[-1], at=3)]
+        self.assertIn("premature_successor_input", check(*early)["violations"])
+        double = normal + [dict(normal[2], request_id=3, at=2.2)]
+        self.assertIn("duplicate_successor", check(*double)["violations"])
 
     def test_precompletion_and_warmup_feedback(self):
         rows = [

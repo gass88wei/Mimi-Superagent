@@ -59,6 +59,14 @@ EXTRA = set(VISUAL) | {
     "request_started",
     "item_ready",
     "waiting_for_frame",
+    "enqueued",
+    "promoted",
+    "reconciled",
+    "receipt_unknown",
+    "turn_failed",
+    "observation_requested",
+    "unchanged_after_input",
+    "grid_unresolved",
     "authorized",
     "feedback",
     "feedback_deferred",
@@ -113,6 +121,8 @@ def clean(event, board=False):
     fields.update(
         [
             "count",
+            "ordinal",
+            "predecessor",
             "state_version",
             "intent_version",
             "frame_seq",
@@ -155,7 +165,7 @@ def clean(event, board=False):
     for name in (
         ("correct",)
         if board
-        else ("ok", "provisional", "duplicate", "target_changed", "relevant", *VISUAL)
+        else ("ok", "lookahead", "provisional", "duplicate", "target_changed", "relevant", *VISUAL)
     ):
         if name in event and type(event[name]) is bool:
             row[name] = event[name]
@@ -194,6 +204,7 @@ def clean(event, board=False):
                 "lease_expired",
                 "transport_failed",
                 "post_failed",
+                "partial_input",
                 "capture_failed",
                 "monitor_lost",
                 "target_lost",
@@ -204,6 +215,111 @@ def clean(event, board=False):
     if "at" not in row:
         raise ValueError("missing timestamp")
     return row
+
+
+def concurrency_evidence(rows):
+    """Count causal overlaps, never treating a scheduled task as a network send."""
+    starts, reconciled, promoted, posts, receipts = {}, {}, {}, {}, {}
+    calls, parsed, frames, admitted = {}, {}, {}, []
+    uploads, headers = {}, {}
+    violations = []
+    children = defaultdict(list)
+    for row in rows:
+        kind, rid, at = row["kind"], row.get("request_id"), row["at"]
+        if kind == "frame" and "shown" in row:
+            frames[row["seq"]] = row["shown"]
+        if rid is None:
+            continue
+        if kind == "request_started":
+            starts[rid] = row
+            if "predecessor" in row:
+                children[row["predecessor"]].append(rid)
+        if kind in {"network", "decision"}:
+            if "request" in row:
+                calls[rid] = row["request"]
+            if "parsed" in row:
+                parsed[rid] = row["parsed"]
+            if "upload_end" in row:
+                uploads[rid] = row["upload_end"]
+            if "headers" in row and row.get("http_status") == 200:
+                headers[rid] = row["headers"]
+        if kind == "enqueued":
+            admitted.append(row)
+        if kind == "reconciled":
+            reconciled[rid] = at
+        if kind == "promoted":
+            promoted[rid] = at
+        if "action_id" not in row:
+            continue
+        key = rid, row["action_id"]
+        if kind == "post":
+            if key in posts:
+                violations.append("duplicate_post")
+            posts[key] = row
+        elif kind == "receipt":
+            if key in receipts:
+                violations.append("duplicate_receipt")
+            receipts[key] = row
+
+    before_receipt = before_tail = before_both = queued = 0
+    dispatch_overlap = response_overlap = missing_transport = 0
+    for item in admitted:
+        if any(key[0] == item["request_id"] and key in receipts
+               and post.get("ordinal", -1) < item.get("ordinal", -1)
+               and post["at"] < item["at"] < receipts[key]["at"] for key, post in posts.items()):
+            queued += 1
+
+    for parent, ids in children.items():
+        for child in ids:
+            start = starts[child]
+            attempts = [(key, row) for key, row in posts.items()
+                        if key[0] == parent and row["at"] < start["at"]]
+            if not attempts:
+                violations.append("missing_predecessor_post")
+                continue
+            key, prior = max(attempts, key=lambda pair: pair[1]["at"])
+            ack = receipts.get(key, {})
+            shown = frames.get(start.get("seq"))
+            if sum(starts[n]["at"] > prior["at"] for n in ids if n <= child) > 1:
+                violations.append("duplicate_successor")
+            for (rid, _), row in posts.items():
+                if rid != child:
+                    continue
+                if not (ack.get("ok") and parent in reconciled and child in promoted
+                        and parent in parsed and shown is not None and "down" in ack
+                        and ack["down"] < shown and max(ack["at"], parsed[parent]) <= reconciled[parent]
+                        <= promoted[child] <= row["at"]):
+                    violations.append("premature_successor_input")
+            dispatch = calls.get(child)
+            if dispatch is None or shown is None or not ack.get("ok") or "down" not in ack:
+                missing_transport += 1
+                continue
+            if not ack["down"] < shown <= dispatch:
+                continue
+            # request is recorded BEFORE URLSession.resume(). Distinguish
+            # dispatch from confirmed upload and from a local protocol reply.
+            if parent in parsed:
+                gate = min(ack["at"], parsed[parent])
+                dispatch_overlap += int(dispatch < gate)
+                if child in headers:
+                    response_overlap += int(dispatch <= headers[child] < gate)
+            sent = uploads.get(child)
+            if sent is None or sent < dispatch:
+                missing_transport += 1
+                continue
+            before_receipt += int(sent < ack["at"])
+            if parent in parsed:
+                before_tail += int(sent < parsed[parent])
+                before_both += int(sent < min(ack["at"], parsed[parent]))
+    return dict(
+        admitted_during_l1=queued, successor_sends_before_l1=before_receipt,
+        successor_sends_before_completion=before_tail, successor_sends_before_both=before_both,
+        successor_dispatches_before_both=dispatch_overlap,
+        successor_responses_before_both=response_overlap, missing_upload_evidence=missing_transport,
+        lookahead_attempts=sum(map(len, children.values())), violations=violations,
+        overlap=("INVALID" if violations else "OBSERVED" if (before_receipt or before_tail)
+                 else "UNVERIFIED" if missing_transport else "NOT_OBSERVED"),
+    )
 
 
 def metrics(board, runtime):
@@ -550,6 +666,7 @@ def metrics(board, runtime):
         hits_per_second=score["hits"] / 60,
         l1_ok=len(posts) - missing - failed,
         l3_observed=len(observed),
+        concurrency=concurrency_evidence(runtime),
         parsed_action_pairs=parsed_pairs,
         posts_before_parsed=early_posts,
         downs_before_parsed=early_downs,
@@ -735,6 +852,10 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
             file.write(encoded + "\n")
             file.flush()
             rows.append(row)
+            # A static missed warm-up has no scoreboard deadline. A model
+            # asking to park after fresh re-observation is not a completed run.
+            if rows is runtime and row["kind"] == "grid_unresolved":
+                raise RoundFailure("grid unresolved; no safe action")
             if row["kind"] == until:
                 return
             if rows is board and row["kind"] not in (
@@ -840,6 +961,8 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
                 return result
             if not result["scored_requests"] or not result["l1_ok"]:
                 raise RoundFailure("no native click evidence")
+            if result["concurrency"]["violations"]:
+                result.update(status="FAIL", error="inconsistent concurrency trace")
             if not result["l2_hits"]:
                 result.update(status="FAIL", error="no independent board hit")
             return result
@@ -882,6 +1005,9 @@ async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds:
             summary = {"status": "FAIL", "error": type(exc).__name__}
         if native_tools:
             summary["native_tools_requested"] = True
+            # Status describes scoring only. Do not promote a hit or a CI
+            # success to acceptance of the parallel architecture.
+            summary["architecture"] = "FAIL" if summary["status"] == "FAIL" else "UNVERIFIED"
             summary["arm"] = "A" if on_demand else "B"
             summary["requested"] = {"model": "deepseek-flash", "effort": "high"}
         summary["seed"] = seed

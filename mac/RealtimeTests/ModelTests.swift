@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 
 @available(macOS 14.0, *)
 @main
@@ -255,6 +256,8 @@ extension ModelTests {
 
 @available(macOS 14, *)
 private final class HighProtocol: URLProtocol {
+    static let gate = AsyncStream<() -> Void>.makeStream()
+
     static let reason: [String:Any] = ["type":"reasoning","id":"r","content":[["type":"reasoning_text","text":"fixture"]]]
     static let click: [String:Any] = ["type":"function_call","name":"click","arguments":"{\"x\":319,\"y\":7}",
                                       "call_id":"c","status":"completed"]
@@ -273,14 +276,17 @@ private final class HighProtocol: URLProtocol {
         for (index, item) in output.enumerated() {
             events.append(["type":"response.output_item.done","output_index":index,"item":item])
         }
-        events.append(["type":"response.completed","response":["output":output,"status":"completed",
-            "usage":["output_tokens_details":["reasoning_tokens":3]]] as [String:Any]])
-        for event in events {
+        func send(_ event: [String:Any]) {
             let bytes = Data("data: ".utf8) + (try! JSONSerialization.data(withJSONObject: event)) + Data("\r\n\r\n".utf8)
-            client!.urlProtocol(self, didLoad: bytes.prefix(9))
-            client!.urlProtocol(self, didLoad: bytes.dropFirst(9))
+            self.client!.urlProtocol(self, didLoad: bytes.prefix(9))
+            self.client!.urlProtocol(self, didLoad: bytes.dropFirst(9))
         }
-        client!.urlProtocolDidFinishLoading(self)
+        for event in events { send(event) }
+        Self.gate.continuation.yield {
+            send(["type":"response.completed","response":["output":output,"status":"completed",
+                "usage":["output_tokens_details":["reasoning_tokens":3]]] as [String:Any]])
+            self.client!.urlProtocolDidFinishLoading(self)
+        }
     }
 }
 
@@ -319,9 +325,25 @@ extension ModelTests {
             let frame = RTFrame.fixture(seq:1, shown:1, width:640, height:320, binding:UUID(),
                 stride:2560, pixels:Data(repeating:0,count:2560*320))
             let (stream, sink) = AsyncThrowingStream<[RTCommand],Error>.makeStream()
-            let result = try await model.flow(goal:"fixture", frame:frame, requestID:1, sink:sink)
+            var gates = HighProtocol.gate.stream.makeAsyncIterator()
+            let flow = Task { try await model.flow(goal:"fixture", frame:frame, requestID:1, sink:sink) }
+            let watchdog = Task {
+                try await Task.sleep(for:.seconds(5))
+                fatalError("model did not advance across the held transport gate")
+            }
+            guard let finish = await gates.next() else { fatalError("missing completion gate") }
+            if demand { finish() }
             var groups = [[RTCommand]]()
-            for try await batch in stream { groups.append(batch) }
+            var deliveryTimes = [Double]()
+            for try await batch in stream {
+                deliveryTimes.append(CACurrentMediaTime())
+                groups.append(batch)
+                if !demand && groups.count == 2 { finish() }
+            }
+            let result = try await flow.value
+            watchdog.cancel()
+            let parsed = result.timings["parsed"]!
+            precondition(deliveryTimes.allSatisfy { demand ? $0 >= parsed : $0 < parsed })
             precondition(groups.map(\.count) == (demand ? [2] : [1,1]))
             precondition(groups.flatMap { $0 } == result.commands && result.commands[0].x == 639)
             precondition(result.timings["reasoning_tokens"] == 3)
@@ -346,7 +368,7 @@ extension ModelTests {
             precondition(input[5]["call_id"] as? String == "k" && (parts[0]["text"] as! String).contains("0/1"))
             precondition(parts.last?["image_url"] as? String == "data:image/png;base64,AQ==")
             for i in 2...13 {
-                for j in 0...1 {
+                for j in [1, 0, 1] {
                     model.noteReceipt(request:i, action:2*i+j, command:result.commands[j], ok:true, down:1)
                 }
                 try model.commit(result, completed:2, request:i)
