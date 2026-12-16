@@ -13,7 +13,7 @@ export function encodeWav(chunks, sampleRate) {
 }
 
 export function createMicrophoneCapture({mediaDevices=globalThis.navigator?.mediaDevices,
-  AudioContext=globalThis.AudioContext??globalThis.webkitAudioContext,maxSeconds=30,onInterrupted=()=>{}}={}) {
+  AudioContext=globalThis.AudioContext??globalThis.webkitAudioContext,maxSeconds=30,onPCM=null,onInterrupted=()=>{}}={}) {
   let audio,stream,source,processor,mute,chunks=[],state='idle',generation=0,frames=0;
   async function release() {
     if(processor)processor.onaudioprocess=null;
@@ -38,7 +38,11 @@ export function createMicrophoneCapture({mediaDevices=globalThis.navigator?.medi
       processor.onaudioprocess=event=>{
         if(state!=='recording')return;
         const samples=event.inputBuffer.getChannelData(0),remaining=Math.max(0,Math.floor(audio.sampleRate*maxSeconds)-frames);
-        if(remaining){const copy=new Float32Array(samples.subarray(0,remaining));chunks.push(copy);frames+=copy.length;}
+        if(remaining){
+          const copy=new Float32Array(samples.subarray(0,remaining));
+          chunks.push(copy);frames+=copy.length;
+          if(onPCM)onPCM(copy.slice(),audio.sampleRate);
+        }
       };
       source.connect(processor);processor.connect(mute);mute.connect(audio.destination);state='recording';
       stream.getTracks().forEach(t=>t.addEventListener?.('ended',()=>{if(state==='recording'){void cancel();onInterrupted();}},{once:true}));

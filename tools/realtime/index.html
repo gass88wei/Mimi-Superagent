@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mimi · 实时操作实验</title>
+<style>
+*{box-sizing:border-box}body{max-width:920px;margin:5vh auto;padding:0 22px;background:#f6f7fb;color:#1e2540;font:15px/1.55 system-ui}
+header,form,footer,section{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:16px 0}
+h1{font-size:21px;font-weight:640;margin:0 auto 0 0}small,#status{color:#515f79}
+#stage{position:relative;background:#121829;border-radius:16px;overflow:hidden;box-shadow:0 10px 32px #23345016}
+img{display:block;width:100%;height:auto}button,input{font:inherit;padding:10px 16px;border:1px solid #d9deeb;border-radius:12px;background:white;color:inherit}
+button{cursor:pointer}button:disabled{opacity:.5;cursor:default}input{flex:1;min-width:170px}
+#run,#approve{background:#364bb8;color:white;border-color:transparent}#stop{color:#ac3432;background:#fff1ed}
+#status{margin-right:auto}#score,output{font-variant-numeric:tabular-nums}output{font-size:14px;overflow-wrap:anywhere}
+aside{background:#fff5cf;padding:12px;border-radius:10px;overflow-wrap:anywhere}pre{white-space:pre-wrap}
+</style>
+<header><h1>Mimi · 实时操作实验</h1><small id="mode">等待连接</small></header>
+<div id="stage"><img id="frame" alt="等待第一帧"></div>
+<section><span id="status" role="status">正在连接</span><span id="score"></span><button id="stop">接管 · Esc</button></section>
+<aside hidden id="proposal"><b>确认目标窗口和下一步操作</b><pre id="action"></pre><button id="approve">仅执行这一步</button></aside>
+<form><input id="goal" aria-label="操作目标" maxlength="1500" value="点击蓝色圆点"><button type="button" id="mic" disabled>语音</button><button id="run" disabled>执行一次</button></form>
+<label hidden id="vadOption"><input type="checkbox" id="vad" checked style="min-width:0"> 停顿断句　</label><small id="hint">未加载 VIP5 时仅开放文字指令</small>
+<footer><output id="timing"></output></footer>
+<script type="module" src="/lab.js"></script>
+</html>
