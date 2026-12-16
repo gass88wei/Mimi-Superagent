@@ -315,6 +315,12 @@ extension ModelTests {
             do { try feed(["type":event]); fatalError("accepted incomplete") } catch {}
         }
         do { _ = try items.finish(["status":"completed","output":[]]); fatalError("output mismatch") } catch {}
+        func checkDispatch(_ body: [String:Any], expected: Bool) {
+            let click = (body["tools"] as! [[String:Any]]).first { $0["name"] as? String == "click" }!
+            let fields = (click["parameters"] as! [String:Any])["properties"] as! [String:Any]
+            precondition((fields["dispatch"] != nil) == expected)
+            precondition((body["instructions"] as! String).contains("independent_last") == expected)
+        }
         for demand in [false,true] {
             let config = URLSessionConfiguration.ephemeral
             config.protocolClasses = [HighProtocol.self]
@@ -355,6 +361,7 @@ extension ModelTests {
                 return try JSONSerialization.jsonObject(with: request.httpBody!) as! [String:Any]
             }
             let next = try body()
+            checkDispatch(next, expected: !demand)
             precondition(next["model"] as? String == "deepseek-flash" && next["stream"] as? Bool == true)
             precondition((next["reasoning"] as? [String:String])?["effort"] == "high")
             precondition(next["tool_choice"] as? String == "required")
@@ -402,6 +409,7 @@ extension ModelTests {
         let request = try grid.makeRequest(goal:"fixture", width:8, height:4, base64:"AQ==")
         let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String:Any]
         let names = (body["tools"] as! [[String:Any]]).compactMap { $0["name"] as? String }
+        checkDispatch(body, expected:false)
         precondition(names == ["click","done"] && body["tool_choice"] as? String == "required")
         precondition(!(body["instructions"] as! String).contains("run_code"))
         var empty = RTActionStream(width:8, height:4, wire:try RTWire(["MIMI_RT_API":"responses"]))
