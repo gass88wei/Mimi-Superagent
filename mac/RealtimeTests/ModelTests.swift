@@ -146,6 +146,22 @@ private final class OfflineProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
     override func startLoading() {
+        if request.url?.path == "/chat/completions" {
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                           headerFields: ["Content-Type":"text/event-stream"])!
+            client!.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            let events = [
+                #"{"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":"run_","arguments":"{\"description\":\"tap\","}},{"index":1,"id":"b","type":"function","function":{"name":"run_code","arguments":"{\"description\":\"write\","}}]},"finish_reason":null}]}"#,
+                #"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"code\":\"await window.typeText(\\\"ok\\\");\"}"}},{"index":0,"id":"_a","function":{"name":"code","arguments":"\"code\":\"await window.click([319,7]);\"}"}}]},"finish_reason":null}]}"#,
+                #"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                #"{"choices":[],"usage":{"total_tokens":42}}"#, "[DONE]"
+            ]
+            let bytes = Data(events.map { "data: " + $0 + "\r\n\r\n" }.joined().utf8)
+            client!.urlProtocol(self, didLoad: bytes.prefix(61))
+            client!.urlProtocol(self, didLoad: bytes.dropFirst(61))
+            client!.urlProtocolDidFinishLoading(self)
+            return
+        }
         precondition(request.httpMethod == "POST" && request.url?.path == "/responses")
         precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer dummy")
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
@@ -176,6 +192,30 @@ extension ModelTests {
         defer { timeout.cancel() }
         let frame = RTFrame.fixture(seq: 17, shown: 1, width: 640, height: 320,
             binding: UUID(), stride: 2560, pixels: Data(repeating: 255, count: 2560 * 320))
+        let native = RTModel(key: "dummy", environment: ["MIMI_RT_EDGE":"320"],
+                             configuration: config, toolsEnabled: true)
+        defer { native.cancel() }
+        for completed in [1, 0] {
+            let batch = try await native.decide(goal: "fixture", frame: frame)
+            precondition(batch.op == "tools" && batch.commands.map(\.callID) == ["call_a","b"])
+            precondition(batch.commands[0].x == 639 && batch.commands[0].y == 15)
+            precondition(batch.commands[1].text == "ok")
+            native.acknowledge(batch.commands, completed: completed)
+            let next = try native.makeRequest(goal: "fixture", width: 8, height: 4, base64: "AQ==")
+            let body = try JSONSerialization.jsonObject(with: next.httpBody!) as! NSDictionary
+            let messages = body["messages"] as! [[String:Any]]
+            precondition(body["tools"] != nil && body["max_tokens"] as? Int == 256)
+            precondition(!(messages[0]["content"] as! String).contains("exactly one action"))
+            precondition(messages.map { $0["role"] as! String } == ["system","assistant","tool","tool","user"])
+            let calls = messages[1]["tool_calls"] as! [[String:Any]]
+            precondition(calls.map { $0["id"] as! String } == ["call_a","b"])
+            let function = calls[0]["function"] as! [String:String]
+            precondition(function["arguments"] == #"{"description":"tap","code":"await window.click([319,7]);"}"#)
+            for (i,id) in ["call_a","b"].enumerated() {
+                precondition(messages[i+2]["tool_call_id"] as? String == id)
+                precondition(messages[i+2]["content"] as? String == "Confirmed posted: \(i == 0 ? completed : 0). Effect unknown.")
+            }
+        }
         model.preencode(frame)
         let newer = RTFrame.fixture(seq: 18, shown: 2, width: 640, height: 320,
             binding: UUID(), stride: 2560, pixels: Data(repeating: 0, count: 2560 * 320))

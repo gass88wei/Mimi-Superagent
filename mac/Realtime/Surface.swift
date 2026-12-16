@@ -397,7 +397,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   }
 
   // Front to back. Even a recognized display surface needs a separate mouse-down hit test.
-  private func valid(_ rect: CGRect, at point: CGPoint? = nil) -> Bool {
+  private func valid(_ rect: CGRect, at point: CGPoint? = nil, unobstructed: Bool = false) -> Bool {
     guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
       as? [[String: Any]] else { return false }
     for window in windows {
@@ -407,7 +407,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
         return window[kCGWindowOwnerPID as String] as? Int32 == pid && rect == area &&
           (window[kCGWindowAlpha as String] as? Double ?? 0) > 0
       }
-      if let point, area.contains(point) {
+      if let point, area.contains(point) || (unobstructed && area.intersects(rect)) {
         var display = CGDirectDisplayID()
         var count: UInt32 = 0
         guard let layer = window[kCGWindowLayer as String] as? Int,
@@ -419,6 +419,204 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       }
     }
     return false
+  }
+
+  private static let keys: [String: CGKeyCode] = [
+    "a":0,"s":1,"d":2,"f":3,"h":4,"g":5,"z":6,"x":7,"c":8,"v":9,"b":11,
+    "q":12,"w":13,"e":14,"r":15,"y":16,"t":17,"1":18,"2":19,"3":20,"4":21,
+    "6":22,"5":23,"=":24,"9":25,"7":26,"-":27,"8":28,"0":29,"]":30,"o":31,
+    "u":32,"[":33,"i":34,"p":35,"return":36,"enter":36,"l":37,"j":38,"'":39,
+    "k":40,";":41,"\\":42,",":43,"/":44,"n":45,"m":46,".":47,"tab":48,
+    "space":49," ":49,"`":50,"backspace":51,"escape":53,"esc":53,"home":115,
+    "pageup":116,"delete":117,"end":119,"pagedown":121,"left":123,"right":124,
+    "down":125,"up":126,"arrowleft":123,"arrowright":124,"arrowdown":125,"arrowup":126
+  ]
+
+  static func key(_ command: RTCommand) -> (CGKeyCode, CGEventFlags)? {
+    guard let code = keys[command.text.lowercased()] else { return nil }
+    var flags = CGEventFlags()
+    for name in command.modifiers {
+      switch name.lowercased() {
+      case "shift": flags.insert(.maskShift)
+      case "cmd", "command", "meta": flags.insert(.maskCommand)
+      case "alt", "option": flags.insert(.maskAlternate)
+      case "ctrl", "control": flags.insert(.maskControl)
+      default: return nil
+      }
+    }
+    // Permit local editing/navigation chords only. No app switching or clipboard.
+    let chord = flags.subtracting(.maskShift)
+    if chord == .maskCommand {
+      guard [0,6,123,124,125,126].contains(code) else { return nil }
+    } else if chord == .maskAlternate {
+      guard [51,117,123,124,125,126].contains(code) else { return nil }
+    } else if chord == .maskControl {
+      guard [0,2,3,11,14].contains(code) else { return nil }
+    } else if !chord.isEmpty { return nil }
+    return (code, flags)
+  }
+
+  static func accepts(_ c: RTCommand, source: RTFrame, latest: RTFrame) -> Bool {
+    if c.op != "pressKey" && !c.modifiers.isEmpty { return false }
+    switch c.op {
+    case "typeText","pressKey":
+      guard source.agrees(with: latest, x: 0, y: 0), !latest.changed(from: source) else { return false }
+      if c.op == "pressKey" { return key(c) != nil }
+      return !c.text.isEmpty && c.text.utf8.count <= 16384 && !c.text.utf8.contains(0)
+    case "drag":
+      guard source.agrees(with: latest, x: c.x2, y: c.y2),
+        c.x != c.x2 || c.y != c.y2 else { return false }
+    case "scroll":
+      guard (-10...10).contains(c.dx), (-10...10).contains(c.dy),
+        c.dx != 0 || c.dy != 0 else { return false }
+    case "click","doubleClick","rightClick","move": break
+    default: return false
+    }
+    return source.agrees(with: latest, x: c.x, y: c.y)
+  }
+
+  // AX does not expose a public CGWindowID. Require an unambiguous geometry
+  // match and a focused child of the same AX window.
+  private func focused(_ rect: CGRect) -> AXUIElement? {
+    let app = AXUIElementCreateApplication(pid)
+    func attribute(_ item: AXUIElement, _ name: String) -> CFTypeRef? {
+      var value: CFTypeRef?
+      guard AXUIElementCopyAttributeValue(item, name as CFString, &value) == .success else { return nil }
+      return value
+    }
+    var origin = CGPoint.zero, size = CGSize.zero
+    guard let window = attribute(app, kAXFocusedWindowAttribute),
+      CFGetTypeID(window) == AXUIElementGetTypeID(),
+      let child = attribute(app, kAXFocusedUIElementAttribute),
+      CFGetTypeID(child) == AXUIElementGetTypeID(),
+      let parent = attribute(child as! AXUIElement, kAXWindowAttribute), CFEqual(parent, window),
+      let p = attribute(window as! AXUIElement, kAXPositionAttribute),
+      let s = attribute(window as! AXUIElement, kAXSizeAttribute),
+      CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID(),
+      AXValueGetValue(p as! AXValue, .cgPoint, &origin),
+      AXValueGetValue(s as! AXValue, .cgSize, &size), CGRect(origin: origin, size: size) == rect,
+      let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+    else { return nil }
+    for item in list where item[kCGWindowOwnerPID as String] as? Int32 == pid &&
+      item[kCGWindowNumber as String] as? UInt32 != windowID {
+      guard let d = item[kCGWindowBounds as String] as? NSDictionary,
+        let area = CGRect(dictionaryRepresentation: d), area != rect else { return nil }
+    }
+    return (child as! AXUIElement)
+  }
+
+  func post(command c: RTCommand, source: RTFrame, completion: @escaping (Bool, Double) -> Void) throws {
+    if c.op == "click" && c.modifiers.isEmpty {
+      try post(x: c.x, y: c.y, source: source, completion: completion)
+      return
+    }
+    let rect = try lock.withLock {
+      guard !closed, source.binding == binding, let latest,
+        Self.accepts(c, source: source, latest: latest) else { throw SurfaceError.invalidClick }
+      return bounds
+    }
+    DispatchQueue.main.async { [self] in
+      let keyboard = c.op == "typeText" || c.op == "pressKey"
+      let focus = keyboard ? focused(rect) : nil
+      func point(_ x: Int, _ y: Int) -> CGPoint {
+        CGPoint(x: rect.minX + (CGFloat(x) + 0.5) * rect.width / CGFloat(source.width),
+          y: rect.minY + (CGFloat(y) + 0.5) * rect.height / CGFloat(source.height))
+      }
+      let start = keyboard ? CGPoint(x: rect.midX, y: rect.midY) : point(c.x, c.y)
+      let end = c.op == "drag" ? point(c.x2, c.y2) : start
+      var batches = [[CGEvent]]()
+      do {
+        if keyboard {
+          guard focus != nil else { throw SurfaceError.target }
+          let (code, flags) = c.op == "pressKey" ? Self.key(c)! : (0, CGEventFlags())
+          var chunks = [[UniChar]]()
+          if c.op == "typeText" {
+            var units = [UniChar]()
+            for scalar in c.text.unicodeScalars {
+              if units.count + scalar.utf16.count > 20 { chunks.append(units); units = [] }
+              units.append(contentsOf: scalar.utf16)
+            }
+            chunks.append(units)
+          } else { chunks = [[]] }
+          for chunk in chunks {
+            batches.append(try [true,false].map { down in
+              guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+              else { throw SurfaceError.postAccess }
+              event.flags = flags
+              if !chunk.isEmpty { event.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk) }
+              return event
+            })
+          }
+        } else if c.op == "scroll" {
+          guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line,
+            wheelCount: 2, wheel1: Int32(c.dy), wheel2: Int32(c.dx), wheel3: 0)
+          else { throw SurfaceError.postAccess }
+          event.location = start
+          event.flags = []
+          batches = [[event]]
+        } else {
+          let right = c.op == "rightClick"
+          func mouse(_ type: CGEventType, _ location: CGPoint, _ count: Int64) throws -> CGEvent {
+            guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
+              mouseCursorPosition: location, mouseButton: right ? .right : .left)
+            else { throw SurfaceError.postAccess }
+            event.flags = []
+            event.setIntegerValueField(.mouseEventClickState, value: count)
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
+            return event
+          }
+          if c.op == "move" { batches = [[try mouse(.mouseMoved, start, 0)]] }
+          else {
+            var events = [try mouse(right ? .rightMouseDown : .leftMouseDown, start, 1)]
+            if c.op == "drag" { events.append(try mouse(.leftMouseDragged, end, 1)) }
+            events.append(try mouse(right ? .rightMouseUp : .leftMouseUp, end, 1))
+            if c.op == "doubleClick" {
+              events += [try mouse(.leftMouseDown, start, 2), try mouse(.leftMouseUp, start, 2)]
+            }
+            batches = [events]
+          }
+        }
+      } catch { completion(false, 0); return }
+
+      var first = 0.0
+      @MainActor func deliver(_ index: Int) {
+        if keyboard {
+          guard let focus, let current = self.focused(rect), CFEqual(focus, current)
+          else { completion(false, first); return }
+        }
+        for p in start == end ? [start] : [start,end] {
+          let screen = NSPoint(x: p.x, y: CGDisplayBounds(CGMainDisplayID()).height - p.y)
+          guard rect.contains(p), self.valid(rect, at: p, unobstructed: keyboard || c.op == "drag"),
+            NSWindow.windowNumber(at: screen, belowWindowWithWindowNumber: 0) == Int(self.windowID)
+          else { completion(false, first); return }
+        }
+        guard CGPreflightScreenCaptureAccess(), CGPreflightPostEventAccess(),
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == self.pid
+        else { completion(false, first); return }
+        let sent = self.lock.withLock {
+          guard !self.closed, let latest = self.latest else { return false }
+          if index == 0 {
+            guard Self.accepts(c, source: source, latest: latest) else { return false }
+          } else {
+            // Earlier chunks change pixels. Continue only in the same focused
+            // element and capture geometry, never across a stream replacement.
+            guard keyboard, latest.binding == source.binding, latest.seq >= source.seq,
+              latest.width == source.width, latest.height == source.height else { return false }
+          }
+          if index == 0 { first = CACurrentMediaTime() }
+          for event in batches[index] {
+            event.setIntegerValueField(.eventSourceUserData, value: self.marker)
+            event.postToPid(self.pid)
+          }
+          return true
+        }
+        if sent && index + 1 < batches.count {
+          DispatchQueue.main.async { deliver(index + 1) }
+        } else { completion(sent, first) }
+      }
+      deliver(0)
+    }
   }
 
   func post(x: Int, y: Int, source: RTFrame, completion: @escaping (Bool, Double) -> Void) throws {

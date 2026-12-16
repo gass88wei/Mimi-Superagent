@@ -51,9 +51,20 @@ struct VisionBridge {
         let goal = "Click the center of the single bright blue square on this 16 by 16 grid. Output a click in image pixel coordinates."
         for seq in 1...160 {
             guard let line = readLine() else { return }
+            let start = CACurrentMediaTime()
             let input = try frame(line, seq, binding)
+            let decoded = CACurrentMediaTime()
             // No posting acknowledgement on this socket. Never infer a click from a decision.
             let result = try await model.decide(goal: goal, frame: input, requestID: seq, lastClick: [])
+            var phases = ["png_decode": (decoded - start) * 1000]
+            for name in ["encode", "upload", "ttft", "model", "decode"] {
+                if let value = result.timings[name + "_ms"], value.isFinite, value >= 0 {
+                    phases[name] = value
+                }
+            }
+            var telemetry = try JSONEncoder().encode(phases)
+            telemetry.append(10)
+            try FileHandle.standardError.write(contentsOf: telemetry)
             var action: [String: Any] = ["op": result.op]
             switch result.op {
             case "click":

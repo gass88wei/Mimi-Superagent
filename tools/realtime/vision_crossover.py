@@ -2,7 +2,7 @@
 
 PYTHONPATH=backend:. python3 -m tools.realtime.vision_crossover --seeds 11 22 33 44
 Append --execute --target /absolute/MimiTarget --app /absolute/Mimi --out /new/path
-for paid trials in a prepared visual_test environment. Enter one key at the TTY.
+for paid trials in a prepared visual_test environment. Enter one key at the TTY or pipe one line on stdin.
 Each seed runs all four arms once. A/C retain measure's 160 iterations,
 B/D retain native_trials' 90 s / 240 action limits. No retries.
 A/B still differ in capture, transport (B uses URLSession) and runtime.
@@ -15,6 +15,8 @@ import argparse
 import asyncio
 import getpass
 import json
+import math
+import statistics
 import os
 from pathlib import Path
 import subprocess
@@ -60,7 +62,7 @@ def compile_bridge(folder):
         "swiftc", "-O", "-swift-version", "5", "-target", "arm64-apple-macosx12.0",
         "-module-cache-path", folder / "cache", "-D", "MIMI_FRAME_TESTS",
         "-D", "MIMI_REALTIME", "mac/Realtime/Surface.swift", "mac/Realtime/Ingress.swift",
-        "mac/Realtime/Model.swift", "mac/RealtimeTests/VisionBridge.swift", "-o", binary,
+        "mac/Realtime/ToolCalls.swift", "mac/Realtime/Model.swift", "mac/RealtimeTests/VisionBridge.swift", "-o", binary,
     ], cwd=ROOT, check=True, timeout=180)
     return binary
 
@@ -85,12 +87,76 @@ async def relay(reader, writer, proc, parse):
         writer.close()
 
 
-async def serve_bridge(binary, key, endpoint, parse):
+BRIDGE_PHASES = ("png_decode", "encode", "upload", "ttft", "model", "decode")
+ACTION_PHASES = (("capture_to_request", "capture", "request"),
+                 ("roundtrip", "request", "response"),
+                 ("response_to_dispatch", "response", "dispatch"),
+                 ("dispatch_to_return", "dispatch", "returned"))
+
+
+async def drain_phases(stream, samples):
+    while True:
+        try:
+            raw = await stream.readline()
+        except ValueError:  # oversized diagnostic
+            continue
+        if not raw:
+            return
+        try:
+            row = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(row, dict) and row.keys() <= set(BRIDGE_PHASES) and all(
+            type(v) in (int, float) and 0 <= v <= 130000 for v in row.values()
+        ):
+            for name, value in row.items():
+                samples.setdefault(name, []).append(value)
+
+
+def visual_segments(actions, live, samples):
+    # A's model interval includes building the wire request. C uses RTModel's request mark.
+    def interval(name, stamps, start, end):
+        if start in stamps and end in stamps and stamps[end] >= stamps[start]:
+            samples.setdefault(name, []).append((stamps[end] - stamps[start]) * 1000)
+
+    frames = {}
+    for event in actions:
+        frames.setdefault(event["index"], {})[event["kind"]] = event["at"]
+    for stamps in frames.values():
+        for phase in ACTION_PHASES:
+            interval(phase[0], stamps, *phase[1:])
+    for event in live:
+        if event["kind"] == "model":
+            interval("ttft", event, "start", "first_token")
+            interval("decode", event, "first_token", "at")
+            interval("model", event, "start", "at")
+    return {name: dict(n=len(v), mean=statistics.mean(v), median=statistics.median(v),
+                       p95=sorted(v)[math.ceil(.95 * len(v)) - 1])
+            for name, v in samples.items() if v}
+
+
+def metrics(row):
+    for field in ("hits", "misses", "median_ms", "p95_ms"):
+        row.setdefault(field, None)
+    row["p50_ms"] = row["median_ms"]
+    # Original scorer verifies a 60 second visible board window.
+    row["hits_per_second"] = row["hits"] / 60 if row["hits"] is not None else None
+    segments = row.setdefault("segments_ms", {})
+    for name in (*BRIDGE_PHASES, *(phase[0] for phase in ACTION_PHASES)):
+        segments.setdefault(name, None)
+    for stats in segments.values():
+        if stats:
+            stats["p50"] = stats["median"]
+    return row
+
+
+async def serve_bridge(binary, key, endpoint, parse, samples=None):
     endpoint.parent.mkdir(mode=0o700)
     proc = await asyncio.create_subprocess_exec(
         binary, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, env=preset("C"), limit=4096,
+        stderr=asyncio.subprocess.PIPE, env=preset("C"), limit=4096,
     )
+    drain = asyncio.create_task(drain_phases(proc.stderr, samples if samples is not None else {}))
     connection = asyncio.get_running_loop().create_future()
 
     def accept(reader, writer):
@@ -108,7 +174,10 @@ async def serve_bridge(binary, key, endpoint, parse):
     finally:
         endpoint.unlink(missing_ok=True)
         proc.stdin.close()
-        await native_trials.shutdown(proc)
+        try:
+            await native_trials.shutdown(proc)
+        finally:
+            await drain
 
 
 async def visual(arm, seed, target, folder, key, bridge, baseline):
@@ -123,9 +192,10 @@ async def visual(arm, seed, target, folder, key, bridge, baseline):
 async def _visual(arm, seed, target, folder, key, bridge, baseline):
     endpoint = folder / "visual-ipc/model.sock"
     log = folder / "visual-live.jsonl"
+    samples = {}
     server = asyncio.create_task(
         baseline.run_live(key, log) if arm == "A"
-        else serve_bridge(bridge, key, endpoint, baseline.parse)
+        else serve_bridge(bridge, key, endpoint, baseline.parse, samples)
     )
     try:
         async with asyncio.timeout(10):
@@ -137,10 +207,18 @@ async def _visual(arm, seed, target, folder, key, bridge, baseline):
         await baseline.measure(target, seed, folder)
         if arm == "C" or server.done():
             await server
-        if arm == "A" and any(e["kind"] == "error" for e in baseline.read_events(log)):
+        live = baseline.read_events(log) if arm == "A" else []
+        if any(e["kind"] == "error" for e in live):
             raise RuntimeError("baseline model error")
         score = baseline.summarize(baseline.read_events(folder / "mimi-board.jsonl"))
-        return dict(score, status="PASS" if score["hits"] else "FAIL")
+        actions = baseline.read_events(folder / "actions.jsonl")
+        # Uncaught provider errors can close run_live's handler without an error record.
+        if arm == "A" and {e["index"] for e in actions if e["kind"] == "request"} != {
+            e["index"] for e in live if e["kind"] == "model"
+        }:
+            raise RuntimeError("incomplete baseline model trace")
+        segments = visual_segments(actions, live, samples)
+        return metrics(dict(score, segments_ms=segments, status="PASS" if score["hits"] else "FAIL"))
     finally:
         server.cancel()
         await asyncio.gather(server, return_exceptions=True)
@@ -154,8 +232,14 @@ async def trial(arm, seed, args, folder, key, bridge, baseline):
             )
             if len(rows) != 1 or rows[0]["seed"] != seed:
                 raise ValueError("unpaired result")
-            return rows[0]
+            return metrics(rows[0])
         return await visual(arm, seed, args.target, folder, key, bridge, baseline)
+
+
+def read_key():
+    if sys.stdin.isatty():
+        return getpass.getpass("DeepSeek API Key: ")
+    return sys.stdin.readline(515).rstrip("\r\n")
 
 
 def main():
@@ -173,15 +257,15 @@ def main():
     print(json.dumps(manifest), flush=True)
     if not args.execute:
         return 0
-    if not sys.stdin.isatty() or not args.out or args.out.exists() or not all(
+    if not args.out or args.out.exists() or not all(
         p and p.is_absolute() and p.is_file() and os.access(p, os.X_OK)
         for p in (args.target, args.app)
     ):
-        parser.error("TTY, new output directory and absolute executable paths required")
+        parser.error("new output directory and absolute executable paths required")
     from . import visual_test
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         bridge = compile_bridge(Path(tmp))
-        key = getpass.getpass("DeepSeek API Key: ")
+        key = read_key()
         if not 1 <= len(key) <= 512 or not all(33 <= ord(c) <= 126 for c in key):
             parser.error("invalid key")
         args.out.mkdir(mode=0o700, parents=True)
@@ -194,7 +278,7 @@ def main():
                     # Isolate baseline connection handlers and reap them between arms.
                     result = asyncio.run(trial(arm, seed, args, folder, key, bridge, visual_test))
                 except Exception as exc:
-                    result = dict(status="FAIL", error=type(exc).__name__)
+                    result = metrics(dict(status="FAIL", error=type(exc).__name__))
                 row = dict(result, seed=seed, arm=arm)
                 encoded = json.dumps(row, allow_nan=False)
                 print(encoded, file=output, flush=True)

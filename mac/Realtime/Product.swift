@@ -26,13 +26,15 @@ struct RTSessionExpiry {
     init(pid: Int32, windowID: UInt32, key: String, goal: String, limit: Int,
          seconds: Double, optical: Bool, expiry: RTSessionExpiry? = nil,
          environment: [String: String] = ProcessInfo.processInfo.environment,
+         toolsEnabled: Bool,
          emit: @escaping ([String: Any]) -> Void,
          confirm: @escaping (Int, Int) async -> Bool,
          drained: @escaping () -> Void = {}) {
         self.expiry = expiry
         let observer = optical ? RTOptical(pid: pid, windowID: windowID) : nil
         runtime = RTRuntime(surface: RTSurface(pid: pid, windowID: windowID),
-                            model: RTModel(key: key, environment: environment), goal: goal, limit: limit,
+                            model: RTModel(key: key, environment: environment, toolsEnabled: toolsEnabled),
+                            goal: goal, limit: limit,
                             seconds: min(seconds, expiry?.remaining() ?? seconds), emit: { event in
             observer?.ingest(event)
             if event["kind"] as? String == "stopped" { observer?.stop() }
@@ -99,7 +101,7 @@ struct RTSessionExpiry {
         var values: [String: String] = [:]
         while let name = args.popFirst() {
             switch name {
-            case "--realtime-native", "--key-stdin", "--key-lease", "--benchmark-grid":
+            case "--realtime-native", "--key-stdin", "--key-lease", "--benchmark-grid", "--native-tools":
                 guard flags.insert(name).inserted else { exit(2) }
             case "--pid", "--window", "--seconds", "--limit":
                 guard values[name] == nil, let value = args.popFirst() else { exit(2) }
@@ -134,7 +136,8 @@ struct RTSessionExpiry {
 
         let product = RTProduct(pid: pid, windowID: id, key: key,
             goal: "Click the center of the single bright blue square on this 16 by 16 grid. Output a click in image pixel coordinates.",
-            limit: limit, seconds: seconds, optical: false, expiry: expiry, emit: write,
+            limit: limit, seconds: seconds, optical: false, expiry: expiry,
+            toolsEnabled: flags.contains("--native-tools"), emit: write,
             confirm: { _, _ in !target.isTerminated }, drained: {
                 // Queue exit behind every event, including metrics delivered after stopped.
                 let status = exitStatus

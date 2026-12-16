@@ -6,7 +6,6 @@ The 15 s deadline covers both processes together after compilation.
 import argparse
 import json
 import math
-import platform
 import signal
 import subprocess
 import tempfile
@@ -103,8 +102,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / "SurfaceProbe"
         subprocess.run(["swiftc", "-module-cache-path", str(Path(tmp) / "cache"),
-                        "-target", platform.machine() + "-apple-macosx14.0",
-                        "-O", "-D", "MIMI_REALTIME", "mac/Realtime/Surface.swift",
+                        "-swift-version", "5", "-target", "arm64-apple-macosx14.0",
+                        "-O", "-D", "MIMI_REALTIME", "mac/Realtime/ToolCalls.swift",
+                        "mac/Realtime/Surface.swift",
                         "mac/RealtimeTests/SurfaceProbe.swift", "-o", binary],
                        cwd=root, check=True)
         with path.open("xb", buffering=0) as log:

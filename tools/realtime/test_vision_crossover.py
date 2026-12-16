@@ -3,6 +3,7 @@ Set MIMI_TEST_BRIDGE to a compiled binary to include offline PNG validation.
 """
 import asyncio
 import base64
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,10 @@ from . import vision_crossover as cross
 
 
 class Crossover(unittest.IsolatedAsyncioTestCase):
+    def test_pipe(self):
+        with patch.object(cross.sys, "stdin", io.StringIO("stub\r\nnext")):
+            self.assertEqual(cross.read_key(), "stub")
+
     def test_order(self):
         plan = cross.schedule(range(4))
         self.assertEqual(len(set(plan)), 16)
@@ -39,6 +44,30 @@ class Crossover(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(env["MIMI_RT_EDGE"], edge)
                 self.assertEqual(env["MIMI_RT_FORMAT"], "png" if arm == "B" else "jpeg")
                 self.assertEqual(env, cross.preset(arm))
+
+    def test_trace_metrics(self):
+        actions = [dict(index=0, kind=k, at=t) for k, t in
+                   (("capture", 1), ("request", 2), ("response", 4))]
+        live = [dict(kind="model", start=2, first_token=3, at=3.5)]
+        row = cross.metrics(dict(hits=30, misses=2, median_ms=55, p95_ms=90,
+                                 segments_ms=cross.visual_segments(actions, live, {})))
+        self.assertEqual(row["hits_per_second"], .5)
+        self.assertEqual(row["p50_ms"], 55)
+        stages = row["segments_ms"]
+        for name, value in dict(ttft=1000, decode=500, model=1500, roundtrip=2000).items():
+            self.assertEqual(stages[name]["p50"], value)
+            self.assertEqual(stages[name]["p95"], value)
+        self.assertIsNone(stages["encode"])
+        self.assertIsNone(stages["dispatch_to_return"])
+
+    async def test_numeric_drain(self):
+        stream = asyncio.StreamReader(limit=128)
+        stream.feed_data(b"x" * 256 + b'\n{"model":true}\n{"model":NaN}\n'
+                         b'{"prompt":"ignored"}\n{"encode":0,"ttft":12.5}\n')
+        stream.feed_eof()
+        samples = {}
+        await cross.drain_phases(stream, samples)
+        self.assertEqual(samples, {"encode": [0], "ttft": [12.5]})
 
     def test_pairing(self):
         b, c, d = map(cross.preset, "BCD")
@@ -96,6 +125,7 @@ class Crossover(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             binary = Path(tmp) / "stub"
             binary.write_text('#!/bin/sh\nread key && [ "$key" = stub ] || exit 1\n'
+                              'echo \'{"png_decode":1.5}\' >&2\n'
                               'read frame && echo \'{"op":"done"}\'\n')
             binary.chmod(0o700)
             baseline = SimpleNamespace(run_live=AsyncMock(side_effect=serve),
@@ -107,10 +137,15 @@ class Crossover(unittest.IsolatedAsyncioTestCase):
                 folder.mkdir()
                 result = await cross.visual(arm, 5, "target", folder, "stub", binary, baseline)
                 self.assertEqual(result["status"], "PASS")
+                if arm == "C":
+                    self.assertEqual(result["segments_ms"]["png_decode"]["p50"], 1.5)
                 self.assertEqual(list(folder.iterdir()), [])
             self.assertFalse((folder / "visual-ipc/model.sock").exists())
             self.assertEqual(baseline.measure.await_count, 2)
             baseline.run_live.assert_awaited_once()
+            baseline.read_events = lambda path: [{"kind": "error"}]
+            with self.assertRaisesRegex(RuntimeError, "baseline model error"):
+                await cross.visual("A", 5, "target", Path(tmp), "stub", binary, baseline)
 
     async def test_relay_excludes_metadata(self):
         reader = asyncio.StreamReader()

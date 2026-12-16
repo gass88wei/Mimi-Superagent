@@ -14,11 +14,19 @@ struct RTFrame: @unchecked Sendable {
 }
 
 @available(macOS 14.0, *)
+struct RTCommand: Sendable, Equatable {
+    let op: String
+    var x = 0, y = 0, x2 = 0, y2 = 0, dx = 0, dy = 0
+    var text = "", modifiers = [String](), callID = ""
+}
+
+@available(macOS 14.0, *)
 struct RTDecision: Sendable {
     let op: String
     let x: Int
     let y: Int
     let timings: [String: Double]
+    var commands = [RTCommand]()
 }
 
 @available(macOS 14.0, *)
@@ -51,6 +59,12 @@ struct RTDecision: Sendable {
         answer?.resume(returning: RTDecision(op: op, x: x, y: 2, timings: ["first_token": CACurrentMediaTime()]))
         answer = nil
     }
+    var prefixes = [Int]()
+    func acknowledge(_ commands: [RTCommand], completed: Int) { prefixes.append(completed) }
+    func tools(_ commands: [RTCommand]) {
+        answer?.resume(returning: RTDecision(op: "tools", x: 0, y: 0, timings: [:], commands: commands))
+        answer = nil
+    }
     func cancel() { cancelled = true; click() }
 }
 
@@ -64,6 +78,11 @@ struct RTDecision: Sendable {
     func start(onFrame: @escaping (RTFrame) -> Void, onStop: @escaping (String) -> Void) async throws {
         frame = onFrame
         takeover = onStop
+    }
+    var native = [String]()
+    func post(command: RTCommand, source: RTFrame, completion: @escaping (Bool, Double) -> Void) throws {
+        native.append(command.op)
+        try post(x: command.x, y: command.y, source: source, completion: completion)
     }
     func post(x: Int, y: Int, source: RTFrame, completion: @escaping (Bool, Double) -> Void) throws {
         precondition(!cancelled)
@@ -215,6 +234,8 @@ struct RTDecision: Sendable {
         }
         try await revertedFeedback()
         try await feedbackBarrier()
+        try await freeSpeech()
+        try await nativeBatch()
         try await speech()
         try await repeatPoint()
         try await returningTarget()
@@ -310,6 +331,65 @@ struct RTDecision: Sendable {
         }
     }
 
+    static func freeSpeech() async throws {
+        for (partial, final, reuse) in [("打开项目 A", "打开项目 A", true),
+                                        ("tap Report", "click Report", true),
+                                        ("tap Report", "click report", false)] {
+            let s = RTSurface(), m = RTModel()
+            var decided = false
+            let r = RTRuntime(surface: s, model: m, goal: "", limit: 1, seconds: 5,
+                              emit: { if $0["kind"] as? String == "decision" { decided = true } },
+                              confirm: { _, _ in true })
+            try await r.start()
+            s.frame(RTFrame(seq: 1, scene: 1))
+            r.updateIntent(partial, final: false)
+            await until { m.answer != nil }
+            m.tools([RTCommand(op: "click", x: 50, y: 50)])
+            await until { decided }
+            precondition(s.posts.isEmpty && m.prefixes.isEmpty)
+            r.updateIntent(final, final: true)
+            if !reuse {
+                await until { m.answer != nil }
+                precondition(s.posts.isEmpty && m.prefixes.isEmpty)
+                m.tools([RTCommand(op: "click", x: 60, y: 60)])
+            }
+            await until { s.posts.count == 1 }
+            precondition(m.calls.count == (reuse ? 1 : 2))
+            s.takeover("takeover")
+            await until { s.cancelled }
+        }
+    }
+
+    static func nativeBatch() async throws {
+        let s = RTSurface(), m = RTModel()
+        var events = [[String: Any]](), approvals = 0
+        let r = RTRuntime(surface: s, model: m, goal: "test", limit: 3, seconds: 8,
+                          emit: { events.append($0) }, confirm: { _, _ in approvals += 1; return true })
+        try await r.start()
+        s.frame(RTFrame(seq: 1, scene: 1))
+        await until { m.answer != nil }
+        let input = RTCommand(op: "typeText", text: "private payload")
+        m.tools([RTCommand(op: "click", x: 10, y: 10), RTCommand(op: "click", x: 80, y: 80), input])
+        await until { s.posts.count == 2 }
+        let down = CACurrentMediaTime()
+        s.frame(RTFrame(seq: 2, scene: 2))
+        await until { m.offered.last == 2 }
+        precondition(approvals == 2 && m.prefixes.isEmpty)
+        s.callbacks[1](true, down)
+        s.callbacks[0](true, down)
+        await until { m.answer != nil }
+        precondition(m.prefixes == [2] && m.calls == [1,2])
+        let receipts = events.filter { $0["kind"] as? String == "receipt" }
+        precondition(receipts.compactMap { $0["action_id"] as? Int } == [2,1])
+        precondition(receipts.allSatisfy { $0["request_id"] as? Int == 1 })
+        m.tools([input])
+        await until { s.posts.count == 3 }
+        s.callbacks[2](true, CACurrentMediaTime())
+        await until { s.cancelled }
+        precondition(m.prefixes == [2,1] && approvals == 3 && s.native == ["click","click","typeText"])
+        precondition(!String(describing: events).contains(input.text))
+    }
+
     static func speech() async throws {
         for mode in ["same", "alias", "inflight", "changed", "done", "cancel", "confirm", "stop"] {
             let s = RTSurface(), m = RTModel()
@@ -328,12 +408,12 @@ struct RTDecision: Sendable {
             try await r.start()
             s.frame(RTFrame(seq: 1, scene: 1))
             await until { count("frame") == 1 }
-            for text in ["点", "点击蓝色", "点击蓝色圆两次", "点击蓝色圆然后发送"] {
+            for text in [" ", "点击", "點擊", "单击"] {
                 r.updateIntent(text, final: false)
                 await Task.yield()
             }
             precondition(m.calls.isEmpty)
-            r.updateIntent("点击蓝色圆", final: false)
+            r.updateIntent("点击取消按钮", final: false)
             await until { m.answer != nil }
             if mode == "stop" {
                 r.updateIntent("別點", final: false)
@@ -341,12 +421,12 @@ struct RTDecision: Sendable {
                 continue
             }
             if mode == "inflight" {
-                r.updateIntent("点击藍色圓點", final: true)
+                r.updateIntent("單擊取消按钮", final: true)
                 m.click()
             } else if mode == "cancel" {
-                r.updateIntent("点击红", final: false)
+                r.updateIntent("点击保", final: false)
                 precondition(count("cancellation") == 1 && !s.cancelled)
-                r.updateIntent("点击红色圆", final: true)
+                r.updateIntent("点击保存", final: true)
                 m.click()
             } else {
                 m.click(op: mode == "done" ? "done" : "click")
@@ -354,10 +434,10 @@ struct RTDecision: Sendable {
                 precondition(s.posts.isEmpty && approval == nil && count("authorized") == 0)
                 s.frame(RTFrame(seq: 2, scene: mode == "changed" ? 2 : 1, outside: 1))
                 await until { count("frame") == 2 }
-                r.updateIntent(mode == "same" ? "点击蓝色圆" : "点击藍色圓點", final: true)
+                r.updateIntent(mode == "same" ? "点击取消按钮" : "單擊取消按钮", final: true)
                 if mode == "confirm" {
                     await until { approval != nil }
-                    r.updateIntent("点击绿色方块", final: true)
+                    r.updateIntent("点击取消按钮两次", final: true)
                     approval?.resume(returning: true)
                 }
             }

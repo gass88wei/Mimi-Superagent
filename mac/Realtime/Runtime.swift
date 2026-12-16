@@ -42,6 +42,7 @@ private final class RTFrameSlot: @unchecked Sendable {
     private var final = true
     private var spoken = false
     private var warmed = false
+    private var actionID = 0
     private var requestID = 0
     private var lastClick = [Int]()
     private var reports = [Int: (seq: Int, revision: Int)]()
@@ -53,7 +54,8 @@ private final class RTFrameSlot: @unchecked Sendable {
     private var waiting: CheckedContinuation<Void, Never>?
     private struct Point: Hashable { let x, y: Int }
     private struct Action {
-        let id: Int
+        let id, request: Int
+        let global: Bool
         let frame: RTFrame
         let version: Int
         var down: Double?
@@ -134,13 +136,13 @@ private final class RTFrameSlot: @unchecked Sendable {
         }
     }
 
-    private func record(_ fields: [String: Any], _ revision: Int? = nil, id: Int? = nil) {
+    private func record(_ fields: [String: Any], _ revision: Int? = nil, id: Int? = nil, action: Int? = nil) {
         var event = fields
         if let kind = fields["kind"] as? String, kind != "frame", kind != "stopped" {
             event["request_id"] = id ?? requestID
             if ["validated", "authorized", "post", "receipt", "feedback", "feedback_deferred",
                 "visual_feedback_observed", "visual_feedback_unknown"].contains(kind) {
-                event["action_id"] = id ?? requestID
+                event["action_id"] = action ?? actionID
             }
         }
         event["intent_version"] = revision ?? version
@@ -148,16 +150,17 @@ private final class RTFrameSlot: @unchecked Sendable {
         emit(event)
     }
 
-    private static func clickKey(_ text: String) -> String? {
-        guard text.count <= 1500 else { return nil }
-        let table = Dictionary(uniqueKeysWithValues: zip("點擊藍紅綠黃圓", "点击蓝红绿黄圆"))
-        let key = String(text.map { table[$0] ?? $0 })
-        for color in "蓝红绿黄" {
-            let prefix = "点击" + String(color) + "色"
-            if key == prefix + "圆点" { return prefix + "圆" }
-            if key == prefix + "圆" || key == prefix + "方块" { return key }
+    // Normalize only the verb. Preserve target case, punctuation and internal spaces.
+    private static func intentKey(_ text: String) -> [UInt8]? {
+        guard !text.isEmpty else { return nil }
+        for verb in ["点击", "點擊", "单击", "單擊", "点按", "點按", "click ", "tap "] {
+            if text.prefix(verb.count).lowercased() == verb {
+                let target = text.dropFirst(verb.count).drop(while: { $0.isWhitespace })
+                guard !target.isEmpty else { return nil }
+                return [1] + Array(target.utf8)
+            }
         }
-        return nil
+        return [0] + Array(text.utf8)
     }
 
     private func wake() {
@@ -175,17 +178,18 @@ private final class RTFrameSlot: @unchecked Sendable {
 
     func updateIntent(_ text: String, final: Bool) {
         guard !stopped else { return }
-        let lower = text.lowercased()
+        let lower = text.lowercased().trimmingCharacters(in:
+            CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "。.!！?？")))
         if ["停一下","停下","停止","别点","别发","別發","別點","等等","取消","stop","cancel"]
-            .contains(where: { lower.contains($0) }) {
+            .contains(lower) {
             stop("stop")
             return
         }
         guard !spokenPosted else { return }
         let next = text.count <= 1500 ? text.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        guard !spoken || next != goal || self.final != final else { return }
-        let key = Self.clickKey(next)
-        let compatible = !self.final && key != nil && key == Self.clickKey(goal)
+        guard !spoken || !next.utf8.elementsEqual(goal.utf8) || self.final != final else { return }
+        let key = Self.intentKey(next)
+        let compatible = !self.final && key != nil && key == Self.intentKey(goal)
         version += 1
         spoken = true
         goal = next
@@ -244,7 +248,7 @@ private final class RTFrameSlot: @unchecked Sendable {
         for action in actions.values {
             unknownCount += 1
             record(["kind": "visual_feedback_unknown", "level": "L3", "seq": action.frame.seq],
-                   action.version, id: action.id)
+                   action.version, id: action.request, action: action.id)
         }
         actions.removeAll()
         record(["kind": "stopped", "reason": reason, "feedback_observed": observedCount,
@@ -289,7 +293,7 @@ private final class RTFrameSlot: @unchecked Sendable {
             guard let action = actions[point], frame.seq > action.frame.seq,
                   frame.shown > action.frame.shown,
                   frame.width == action.frame.width, frame.height == action.frame.height,
-                  !action.frame.agrees(with: frame, x: point.x, y: point.y) else { continue }
+                  (action.global ? frame.changed(from: action.frame) : !action.frame.agrees(with: frame, x: point.x, y: point.y)) else { continue }
             // The receipt may arrive after a transient change has disappeared.
             actions[point]?.change = (frame.seq, frame.shown)
             feedback(point)
@@ -303,7 +307,7 @@ private final class RTFrameSlot: @unchecked Sendable {
         actions.removeValue(forKey: point)
         observedCount += 1
         record(["kind": "feedback", "seq": action.frame.seq, "frame_seq": change.seq,
-                "shown": change.shown, "target_changed": true, "level": "L3"], action.version, id: action.id)
+                "shown": change.shown, "target_changed": true, "level": "L3"], action.version, id: action.request, action: action.id)
         if barrier == point { finishFeedback(point, observed: true, action: action) }
     }
 
@@ -316,7 +320,7 @@ private final class RTFrameSlot: @unchecked Sendable {
         }
         feedbackTimer?.cancel()
         record(["kind": observed ? "visual_feedback_observed" : "visual_feedback_unknown",
-                "seq": action.frame.seq, "level": "L3"], action.version, id: action.id)
+                "seq": action.frame.seq, "level": "L3"], action.version, id: action.request, action: action.id)
         if pending == 0 && (spokenPosted || posted == limit) {
             stop(spokenPosted ? "done" : "limit")
         } else if !observed {
@@ -340,7 +344,7 @@ private final class RTFrameSlot: @unchecked Sendable {
                 self.finishFeedback(point, observed: false, action: action)
             }
         }
-        if pending == 0 && barrier == nil {
+        if pending == 0 && barrier == nil && !nativeBatch {
             if spokenPosted { stop("done") }
             else if posted == limit { stop("limit") }
         }
@@ -348,7 +352,7 @@ private final class RTFrameSlot: @unchecked Sendable {
 
     private func schedule() {
         guard active(), barrier == nil, !goal.isEmpty, !spokenPosted, decision == nil, posted < limit,
-              final || (!warmed && Self.clickKey(goal) != nil), let frame = latest,
+              final || (!warmed && Self.intentKey(goal) != nil), let frame = latest,
               needsDecision(frame)
         else { return }
         let revision = version, prompt = goal, speculative = !final
@@ -390,8 +394,11 @@ private final class RTFrameSlot: @unchecked Sendable {
                 if let queued = slot.take() { observe(queued) }
                 try Task.checkCancellation()
                 guard active(), final, let current = latest else { return }
-                if speculative && (result.op != "click" ||
-                    !source.agrees(with: current, x: result.x, y: result.y)) {
+                let candidate = result.commands.first
+                let reusable = result.op == "click" ||
+                    (result.op == "tools" && result.commands.count == 1 && candidate?.op == "click")
+                if speculative && (!reusable ||
+                    !source.agrees(with: current, x: candidate?.x ?? result.x, y: candidate?.y ?? result.y)) {
                     baseline = nil
                     record(["kind": "stale", "seq": source.seq], revision)
                     return
@@ -400,7 +407,8 @@ private final class RTFrameSlot: @unchecked Sendable {
                 case "stop": stop("stop")
                 case "done":
                     if !needsDecision(current) { stop("done") }
-                case "click": await submit(result, source, version)
+                case "click": await submit(RTCommand(op: "click", x: result.x, y: result.y), source, version)
+                case "tools": await batch(result.commands, source, version)
                 default: stop("invalid_decision")
                 }
             } catch is CancellationError where !Task.isCancelled {
@@ -418,16 +426,65 @@ private final class RTFrameSlot: @unchecked Sendable {
         }
     }
 
-    private func submit(_ result: RTDecision, _ source: RTFrame, _ revision: Int) async {
+    private var nativeBatch = false
+    private final class Batch {
+        var sent = 0
+        var delivered = Set<Int>()
+    }
+
+    private func batch(_ commands: [RTCommand], _ source: RTFrame, _ revision: Int) async {
+        guard !commands.isEmpty else { stop("invalid_decision"); return }
+        nativeBatch = true
+        let progress = Batch()
+        defer {
+            nativeBatch = false
+            var prefix = 0
+            while progress.delivered.contains(prefix) { prefix += 1 }
+            if progress.sent > 0 { model.acknowledge(commands, completed: prefix) }
+            if pending == 0 && (spokenPosted || posted == limit) { stop(spokenPosted ? "done" : "limit") }
+        }
+        var points = [Point]()
+        for command in commands {
+            guard active(), !Task.isCancelled, version == revision, posted < limit else { break }
+            // Only disjoint plain clicks can share an observation. Focus, navigation
+            // and overlapping targets require a new decision on changed pixels.
+            if progress.sent > 0 && (command.op != "click" || !command.modifiers.isEmpty ||
+                points.contains(where: { abs(Double($0.x) - Double(command.x)) <= 32 && abs(Double($0.y) - Double(command.y)) <= 32 })) {
+                break
+            }
+            if command.op == "stop" { stop("stop"); return }
+            if command.op == "done" {
+                if let frame = latest, !needsDecision(frame) { stop("done") }
+                return
+            }
+            guard ["click","doubleClick","rightClick","scroll","drag","move","typeText","pressKey"].contains(command.op)
+            else { stop("invalid_decision"); return }
+            let before = progress.sent
+            await submit(command, source, revision, progress)
+            guard progress.sent > before else { break }
+            points.append(Point(x: command.x, y: command.y))
+            if command.op != "click" || !command.modifiers.isEmpty { break }
+        }
+        while active(), !Task.isCancelled, progress.delivered.count < progress.sent {
+            await withCheckedContinuation { waiting = $0 }
+        }
+    }
+
+    private func submit(_ result: RTCommand, _ source: RTFrame, _ revision: Int, _ batch: Batch? = nil) async {
+        actionID = max(actionID + 1, requestID)
+        let id = actionID, request = requestID, index = batch?.sent ?? 0
+        let global = result.op != "click" || !result.modifiers.isEmpty
         let x = result.x, y = result.y, seq = source.seq
         let point = Point(x: x, y: y)
-        guard (0..<source.width).contains(x), (0..<source.height).contains(y)
+        guard (0..<source.width).contains(x), (0..<source.height).contains(y),
+              result.op != "drag" || ((0..<source.width).contains(result.x2) && (0..<source.height).contains(result.y2))
         else { stop("invalid_point"); return }
         func valid() -> Bool {
             if let queued = slot.take() { observe(queued) }
             guard active(), posted < limit, let frame = latest else { return false }
             guard !Task.isCancelled, final, version == revision,
-                  source.agrees(with: frame, x: x, y: y) else {
+                  source.agrees(with: frame, x: x, y: y),
+                  !global || !frame.changed(from: source) else {
                 record(["kind": "stale", "seq": seq], revision)
                 return false
             }
@@ -449,26 +506,42 @@ private final class RTFrameSlot: @unchecked Sendable {
         record(["kind": "validated", "seq": seq, "x": x, "y": y, "at": validated], revision)
         guard valid() else { return }
         let at = CACurrentMediaTime()
-        let id = requestID
         do {
-            try surface.post(x: x, y: y, source: source) { [weak self] ok, down in
+            let completion: (Bool, Double) -> Void = { [weak self] ok, down in
                 let received = CACurrentMediaTime()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.stopped, let action = self.actions[point],
                           action.id == id, action.down == nil else { return }
                     self.pending -= 1
                     self.record(["kind": "receipt", "seq": seq, "ok": ok,
-                                 "down": down, "level": "L1", "at": received], revision, id: id)
+                                 "down": down, "level": "L1", "at": received], revision, id: request, action: id)
                     guard ok else { self.stop("post_failed"); return }
+                    if let batch {
+                        batch.delivered.insert(index)
+                        if batch.delivered.count == batch.sent { self.wake() }
+                    }
                     self.receivedDown(point, down)
                 }
+            }
+            if let batch {
+                try surface.post(command: result, source: source, completion: completion)
+                batch.sent += 1
+                Task { [weak self] in
+                    do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                    catch { return }
+                    guard let self, let action = self.actions[point], action.id == id,
+                          action.down == nil else { return }
+                    self.stop("receipt_timeout")
+                }
+            } else {
+                try surface.post(x: x, y: y, source: source, completion: completion)
             }
             posted += 1
             pending += 1
             spokenPosted = spoken
-            if waitForFeedback || spoken || posted == limit { barrier = point }
-            actions[point] = Action(id: id, frame: source, version: revision)
-            lastClick = [x, y]
+            if batch == nil && (waitForFeedback || spoken || posted == limit) { barrier = point }
+            actions[point] = Action(id: id, request: request, global: global, frame: source, version: revision)
+            lastClick = result.op == "click" ? [x, y] : []
             baseline = latest
             record(["kind": "post", "seq": seq, "x": x, "y": y, "at": at], revision)
             if barrier != nil && !stopped {

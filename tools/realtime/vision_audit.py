@@ -95,6 +95,8 @@ def evaluate(board, runtime):
         raise ValueError
 
     actions = {}
+    parents = {}
+    frames = {}
     stopped = False
     last = -1
     for row in runtime:
@@ -103,18 +105,28 @@ def evaluate(board, runtime):
             stopped = True
             if number(row, "at") < end or row.get("reason") == "takeover":
                 raise ValueError
-        if kind not in ("post", "receipt", "feedback", "visual_feedback_unknown",
+        if kind not in ("request_started", "authorized", "validated", "post", "receipt",
+                        "feedback", "feedback_deferred", "visual_feedback_unknown",
                         "visual_feedback_observed"):
             continue
-        key = index(row, "action_id")
-        if key != index(row, "request_id") or stopped and kind == "post":
+        request = index(row, "request_id")
+        seq = index(row, "seq")
+        if frames.setdefault(request, seq) != seq:
             raise ValueError
+        if kind == "request_started":
+            continue
+        key = index(row, "action_id")
+        if parents.setdefault(key, request) != request:
+            raise ValueError
+        group = actions.setdefault(key, {})
+        if kind in group:
+            raise ValueError
+        # Order posts only. Earlier actions may receive feedback after later posts.
         if kind == "post":
-            if key <= last:
+            if stopped or key <= last:
                 raise ValueError
             last = key
-        group = actions.setdefault(key, {})
-        if kind in group or group and index(next(iter(group.values())), "seq") != index(row, "seq"):
+        elif kind not in ("authorized", "validated") and "post" not in group:
             raise ValueError
         group[kind] = row
 

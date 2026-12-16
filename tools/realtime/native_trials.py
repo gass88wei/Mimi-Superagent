@@ -162,8 +162,6 @@ def clean(event, board=False):
             "initial", "unchanged", "changed", "target_changed", "outside_target"
         ):
             row["visual_state"] = event["visual_state"]
-    if "action_id" in row and row.get("request_id", row["action_id"]) != row["action_id"]:
-        raise ValueError("inconsistent identifiers")
     if kind == "stopped":
         row["reason"] = (
             event.get("reason")
@@ -210,12 +208,31 @@ def metrics(board, runtime):
     end = board[-1]["deadline"]
     groups = defaultdict(dict)
     starts, stale, cancelled = {}, set(), set()
+    runtime = list(runtime)
+    action_ids = defaultdict(set)
+    actions = defaultdict(dict)
+    observed = set()
+    for row in runtime:
+        if "action_id" in row and "request_id" in row:
+            action_ids[row["request_id"]].add(row["action_id"])
     for row in runtime:
         kind = row["kind"]
         rid = row.get("request_id", row.get("action_id"))
         identity = ("request", rid) if rid is not None else row.get(
             "seq", (row.get("intent_version"), row["at"])
         )
+        # Legacy single-action traces may omit the ID on the receipt.
+        if kind in {"validated", "post", "receipt", "feedback", "visual_feedback_observed"}:
+            aid = row.get("action_id")
+            if aid is None and action_ids.get(rid):
+                if len(action_ids[rid]) != 1:
+                    raise ValueError("ambiguous action")
+                aid = next(iter(action_ids[rid]))
+            action = (identity, aid)
+            if (start <= row["at"] < end and ("seq" in row or rid is not None)
+                    and (kind == "visual_feedback_observed"
+                         or (kind == "feedback" and row.get("visual_feedback_observed")))):
+                observed.add(action)
         if kind not in GROUPED:
             if kind == "request_started":
                 starts.setdefault(identity, row["at"])
@@ -226,6 +243,9 @@ def metrics(board, runtime):
             continue
         group = groups[kind]
         seq = row["seq"] if kind == "frame" else identity
+        if kind in {"validated", "post", "receipt"}:
+            seq = action
+            actions[identity][action] = None
         if kind == "network" and seq in group:
             previous = group[seq]
             common = (previous.keys() & row.keys()) - {"at"}
@@ -316,31 +336,35 @@ def metrics(board, runtime):
                 hidden = max(0, min(begin, finish) - lo)
                 samples["preencode_overlap"].append(hidden * 1000)
                 samples["encode_critical"].append((finish - lo - hidden) * 1000)
-        chain = ["shown", "received", *MARKS, "decision", "post", "down", "receipt"]
-        if seq in groups["validated"]:
-            data["validated"] = groups["validated"][seq]["at"]
-        if seq in groups["post"]:
-            data["post"] = groups["post"][seq]["at"]
-            receipt = groups["receipt"].get(seq)
-            if receipt:
-                pending.append((frame_id, data["post"], receipt["at"]))
-            if receipt and receipt["ok"]:
-                data["receipt"] = receipt["at"]
-                if "down" in receipt:
-                    data["down"] = receipt["down"]
-                    clicks[seq] = (data, groups["post"][seq], network)
-                if i + 1 < len(ordered):
-                    nxt = ordered[i + 1][1]["request"]
-                    if data["post"] <= nxt < end:
-                        eligible += 1
-                        overlap += int(nxt < receipt["at"])
-                        span("post", "next_request", dict(data, next_request=nxt))
-        for a, b in itertools.pairwise(chain):
+        for a, b in itertools.pairwise(["shown", "received", *MARKS, "decision"]):
             span(a, b, data)
         span("request", "parsed", data)
-        span("decision", "validated", data)
-        span("validated", "down", data)
-        span("shown", "down", data)
+        request_data = data
+        for action in actions[seq]:
+            data = dict(request_data, action_id=action[1])
+            if action in groups["validated"]:
+                data["validated"] = groups["validated"][action]["at"]
+            if action in groups["post"]:
+                data["post"] = groups["post"][action]["at"]
+                receipt = groups["receipt"].get(action)
+                if receipt:
+                    pending.append((frame_id, data["post"], receipt["at"]))
+                if receipt and receipt["ok"]:
+                    data["receipt"] = receipt["at"]
+                    if "down" in receipt:
+                        data["down"] = receipt["down"]
+                        clicks[action] = (data, groups["post"][action], network)
+                    if i + 1 < len(ordered):
+                        nxt = ordered[i + 1][1]["request"]
+                        if data["post"] <= nxt < end:
+                            eligible += 1
+                            overlap += int(nxt < receipt["at"])
+                            span("post", "next_request", dict(data, next_request=nxt))
+            for a, b in itertools.pairwise(["decision", "post", "down", "receipt"]):
+                span(a, b, data)
+            span("decision", "validated", data)
+            span("validated", "down", data)
+            span("shown", "down", data)
 
     def concurrent(intervals):
         return sum(
@@ -414,7 +438,8 @@ def metrics(board, runtime):
             parts[a + "_to_" + b] = value
         # Signed because the board callback can precede completion.
         parts["board_down_minus_receipt"] = (row["down"] - data["receipt"]) * 1000
-        hit.update(seq=data.get("seq"), request_id=data.get("request_id"), segments_ms=parts)
+        hit.update(seq=data.get("seq"), request_id=data.get("request_id"),
+                   action_id=data["action_id"], segments_ms=parts)
         for name, value in parts.items():
             if value is not None:
                 samples["hit_" + name].append(value)
@@ -471,12 +496,21 @@ def metrics(board, runtime):
     return dict(
         score,
         l1_ok=len(posts) - missing - failed,
-        l3_observed=len({
-            r.get("request_id", r.get("action_id", r.get("seq")))
-            for r in runtime if start <= r["at"] < end
-            and (r["kind"] == "visual_feedback_observed"
-                 or (r["kind"] == "feedback" and r.get("visual_feedback_observed")))
-        } - {None}),
+        l3_observed=len(observed),
+        posted_actions=len(posts),
+        orphan_receipts=sum(
+            start <= r["at"] < end and k not in groups["post"]
+            for k, r in groups["receipt"].items()
+        ),
+        validated_without_post=sum(
+            start <= r["at"] < end and k not in groups["post"]
+            for k, r in groups["validated"].items()
+        ),
+        posts_without_decision=sum(k[0] not in groups["decision"] for k in posts),
+        missing_down=sum(
+            groups["receipt"][k]["ok"] and "down" not in groups["receipt"][k]
+            for k in posts & groups["receipt"].keys()
+        ),
         l2_hits=score["hits"],
         l2_matched=sum(h["segments_ms"] is not None for h in hits),
         missing_usage=connection["total_tokens"]["missing"],
@@ -597,7 +631,7 @@ def validate_key(key, key_lease):
         raise ValueError("expected one key")
 
 
-async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=False):
+async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=False, native_tools=False):
     validate_key(key, key_lease)
     env = dict(os.environ)
     env.pop("DEEPSEEK_API_KEY", None)
@@ -671,6 +705,7 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
             mimi = await launch(
                 str(app),
                 "--realtime-native",
+                *(["--native-tools"] if native_tools else []),
                 "--pid",
                 str(target_proc.pid),
                 "--window",
@@ -735,7 +770,7 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
         await asyncio.gather(*(shutdown(proc) for proc in processes))
 
 
-async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds: list[int], overrides=None, *, key_lease=False):
+async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds: list[int], overrides=None, *, key_lease=False, native_tools=False):
     validate_key(key, key_lease)
     if not seeds or any(not 0 <= seed < 2**64 for seed in seeds):
         raise ValueError("expected UInt64 seeds")
@@ -759,12 +794,15 @@ async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds:
         folder.mkdir(parents=True, exist_ok=False)
         try:
             async with asyncio.timeout(120):
-                summary = await trial(key, app, target, folder, seed, overrides, key_lease=key_lease)
+                summary = await trial(key, app, target, folder, seed, overrides, key_lease=key_lease,
+                                      native_tools=native_tools)
             summary.setdefault("status", "PASS")
         except RoundFailure as exc:
             summary = {"status": "FAIL", "error": str(exc)}
         except Exception as exc:  # noqa: BLE001 - Record only the exception type and stop without retry.
             summary = {"status": "FAIL", "error": type(exc).__name__}
+        if native_tools:
+            summary["native_tools_requested"] = True
         summary["seed"] = seed
         (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         results.append(summary)
@@ -779,6 +817,7 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--seeds", nargs="+", type=int, required=True)
     parser.add_argument("--key-lease", action="store_true")
+    parser.add_argument("--native-tools", action="store_true", help="Request product tools on the same board")
     args = parser.parse_args()
     key = None if args.key_lease else (
         getpass.getpass() if sys.stdin.isatty() else sys.stdin.readline().rstrip("\r\n")

@@ -223,7 +223,7 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             result = await run_trials("placeholder", exe, exe, Path(tmp), [1])
             self.assertEqual(result[0]["error"], "board capture_error")
 
-    async def simulate(self, failure, lease=False):
+    async def simulate(self, failure, lease=False, native_tools=False):
         key = "test-only-placeholder"
 
         def process(rows):
@@ -268,7 +268,7 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             with patch(observe.__module__ + ".task_reader", return_value=None):
                 results = await run_trials(
                     None if lease else key, exe, exe, Path(tmp), [1, 2] if failure else [1],
-                    key_lease=lease
+                    key_lease=lease, native_tools=native_tools
                 )
             self.assertEqual(results[0]["status"], "FAIL" if failure else "PASS")
             if not failure:
@@ -278,6 +278,7 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             for call in launch.call_args_list:
                 self.assertNotIn("DEEPSEEK_API_KEY", call.kwargs["env"])
                 self.assertNotIn(key, call.args)
+            self.assertEqual("--native-tools" in launch.call_args.args, native_tools)
             if lease:
                 self.assertIn("--key-lease", launch.call_args.args)
                 self.assertNotIn("--key-stdin", launch.call_args.args)
@@ -376,3 +377,36 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             clean(dict(rows[-1], superseded=2))
         with self.assertRaises(ValueError):
             metrics(board, rows + [dict(rows[-2], total_tokens=13)])
+
+    async def test_native_tools_opt_in(self):
+        await self.simulate(False, native_tools=True)
+
+    def test_batch_after_stale(self):
+        board = list(BOARD)
+        board[4] = dict(board[4], x=20.5, y=30.5)
+        rows = [
+            ROWS[0],
+            dict(kind="stale", at=3.1, request_id=1),
+            dict(ROWS[1], request_id=2),
+            dict(ROWS[2], request_id=2, action_id=8, x=0, y=0),
+            dict(ROWS[2], request_id=2, action_id=9, x=20, y=30, at=3.75),
+            dict(ROWS[-1], request_id=2, action_id=9),
+            dict(ROWS[-1], request_id=2, action_id=8, down=3.72, at=3.73),
+            dict(kind="network", at=64, request_id=2, total_tokens=17),
+        ]
+        for aid in (8, 9):
+            rows.append(dict(kind="validated", request_id=2, action_id=aid, at=3.65))
+            rows.append(dict(kind="visual_feedback_observed", request_id=2,
+                             action_id=aid, at=4))
+        result = metrics(board, list(map(clean, rows)))
+        self.assertEqual(result["l1_ok"], 2)
+        self.assertEqual(result["l3_observed"], 2)
+        self.assertEqual(result["per_hit"][0]["action_id"], 9)
+        self.assertEqual(result["segments_ms"]["request_to_parsed"]["n"], 1)
+        self.assertEqual(result["segments_ms"]["validated_to_down"]["n"], 2)
+        self.assertAlmostEqual(result["per_hit"][0]["segments_ms"]["post_to_down"], 50)
+        self.assertEqual(result["connection"]["total_tokens"]["total"], 17)
+        rows.append(dict(ROWS[2], request_id=2, action_id=10, at=4))
+        self.assertEqual(metrics(board, rows)["missing_receipts"], 1)
+        with self.assertRaisesRegex(ValueError, "ambiguous action"):
+            metrics(board, rows + [dict(ROWS[-1], request_id=2)])

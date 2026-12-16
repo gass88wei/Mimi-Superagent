@@ -23,10 +23,10 @@ import AppKit
     private let profile = NSPopUpButton()
     private let settings = NSTextField(wrappingLabelWithString: " ")
     private let goal = NSTextField()
-    private let continuous = NSButton(checkboxWithTitle: "连续点击（仅文字目标）", target: nil, action: nil)
+    private let continuous = NSButton(checkboxWithTitle: "连续操作（仅文字目标）", target: nil, action: nil)
     private let speechButton = NSButton(title: "语音开始", target: nil, action: nil)
     private var optical: RTOptical?
-    private let consent = NSButton(checkboxWithTitle: "允许上传所选窗口画面，并授权本次最多点击该窗口一次", target: nil, action: nil)
+    private let consent = NSButton(checkboxWithTitle: "允许向模型上传所选窗口画面，并在该窗口最多操作 1 次", target: nil, action: nil)
     private let info = NSTextField(wrappingLabelWithString: "等待开始")
     private let transcript = NSTextField(wrappingLabelWithString: " ")
     private var targets = [Target]()
@@ -141,12 +141,10 @@ import AppKit
         let edge = (env["MIMI_RT_EDGE"] ?? "0") == "0" ? "原尺寸" : number("EDGE", 320...1280)
         let policy = value("POLICY", ["full", "focus", "hybrid", "temporal", "adaptive"], "full")
         let format = value("FORMAT", ["png", "jpeg", "webp", "gif"], "png")
-        let api = value("API", ["chat", "responses"], "chat")
-        let grammar = value("GRAMMAR", ["json", "compact", "short"], "json")
         return """
         本次配置 · FPS \(value("FPS", ["30", "60", "120", "adaptive"])) · 缓冲 \(value("BUFFER", ["copy", "pool"]))
         \(policy) · \(edge) · \(format) · 质量 \(number("QUALITY", 1...100)) · 预编码 \(value("PREENCODE", ["0", "1"], "1"))
-        \(api) · 细节 \(value("DETAIL", ["auto", "low", "original"])) · \(value("TOKENS", ["32", "64", "128", "256"], "256")) tokens · \(grammar) · 流式 \(value("STREAM", ["0", "1"], "1"))
+        chat · 原生工具 · 细节 \(value("DETAIL", ["auto", "low", "original"], "auto")) · 256 tokens · 流式开启
         """
     }
 
@@ -164,7 +162,7 @@ import AppKit
         profile.target = self
         profile.action = #selector(profileChanged)
         profileChanged()
-        goal.placeholderString = "输入点击目标，或直接选择语音开始"
+        goal.placeholderString = "输入操作目标，或直接选择语音开始"
         picker.target = self
         picker.action = #selector(changed)
         func button(_ title: String, _ action: Selector) -> NSButton {
@@ -180,7 +178,7 @@ import AppKit
         let actions = NSStackView(views: [button("开始", #selector(startText)),
             speechButton, button("取消", #selector(cancel))])
         let note = NSTextField(wrappingLabelWithString:
-            "画面会发给模型。中文语音由本机 18766 端口识别，临时转写仅供预判，定稿后才允许点击。\n手动输入即接管，也可点菜单栏 Mimi。恢复需重新授权并开始新会话。")
+            "可在所选窗口移动指针、点击、拖动、滚动、输入文字或按键。\n中文语音由本机 18766 端口识别，临时转写仅供预判，定稿后才允许操作。\n手动输入即接管，也可点菜单栏 Mimi。恢复需重新授权并开始新会话。")
         let options = NSStackView(views: [remember, button("忘记", #selector(forget)), profile])
         let stack = NSStackView(views: [row, key, options, leaseInfo, goal, note, settings, continuous, consent, actions, info, transcript])
         stack.orientation = .vertical
@@ -236,8 +234,8 @@ import AppKit
         let multi = continuous.state == .on
         speechButton.isEnabled = !multi
         consent.title = multi
-            ? "允许上传所选窗口画面，并授权本次文字目标 30 秒内最多点击 10 次"
-            : "允许上传所选窗口画面，并授权本次最多点击该窗口一次"
+            ? "允许向模型上传所选窗口画面，并在该窗口 30 秒内最多操作 10 次"
+            : "允许向模型上传所选窗口画面，并在该窗口最多操作 1 次"
         changed()
     }
 
@@ -343,7 +341,8 @@ import AppKit
                     return
                 }
                 let session = RTProduct(pid: target.pid, windowID: target.id, key: secret, goal: text,
-                    limit: limit, seconds: multi ? 30 : 45, optical: false, expiry: expiry, environment: environment, emit: { [weak self] event in
+                    limit: limit, seconds: multi ? 30 : 45, optical: false, expiry: expiry, environment: environment,
+                    toolsEnabled: true, emit: { [weak self] event in
                         guard let self, self.epoch == token else { return }
                         let kind = event["kind"] as? String
                         if kind != "stopped" { self.optical?.ingest(event) }
@@ -371,7 +370,6 @@ import AppKit
                         }
                     }, confirm: { [weak self] _, _ in
                         guard let self, self.epoch == token, self.approvals < limit, app.isActive,
-                              self.receipts.count == self.approvals,
                               !speech || self.spokenFinal else { return false }
                         self.approvals += 1
                         return true

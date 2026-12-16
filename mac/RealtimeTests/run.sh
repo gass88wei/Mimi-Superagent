@@ -14,12 +14,16 @@ run_suite() {
         "$@" "${name}Tests.swift" -o "$tmp/$name" && "$tmp/$name" || failed=1
 }
 src=../Realtime
-run_suite Frame "$src/Surface.swift"
-run_suite Model "$src"/{Surface,Ingress,Model}.swift
+run_suite ToolCalls "$src/ToolCalls.swift"
+run_suite Frame "$src"/{ToolCalls,Surface}.swift
+run_suite Model "$src"/{ToolCalls,Surface,Ingress,Model}.swift
+swiftc -swift-version 5 -target arm64-apple-macosx12.0 \
+    -module-cache-path "$tmp/cache" -D MIMI_REALTIME -D MIMI_FRAME_TESTS \
+    "$src"/{ToolCalls,Surface,Ingress,Model}.swift VisionBridge.swift -o "$tmp/bridge" || failed=1
 run_suite Runtime "$src/Runtime.swift"
 run_suite Voice "$src/Voice.swift"
 run_suite KeyLease "$src/KeyLease.swift"
-run_suite Ingress "$src"/{Surface,Ingress}.swift
+run_suite Ingress "$src"/{ToolCalls,Surface,Ingress}.swift
 # Manual only: compile as shown in KeyLeaseTests.swift, then run "$d/test" --keychain-test.
 # ControlsTests checks macOS 14 availability before initializing offscreen AppKit.
 if (( $(sw_vers -productVersion | cut -d. -f1) >= 14 )); then

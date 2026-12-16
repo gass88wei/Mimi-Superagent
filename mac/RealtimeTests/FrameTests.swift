@@ -1,4 +1,4 @@
-// Compile with Surface.swift and -D MIMI_REALTIME -D MIMI_FRAME_TESTS.
+// Compile with ToolCalls.swift, Surface.swift and -D MIMI_REALTIME -D MIMI_FRAME_TESTS.
 import Foundation
 import CoreVideo
 import ImageIO
@@ -22,6 +22,32 @@ struct FrameTests {
     }
 
     let source = frame(1)
+    func allowed(_ command: RTCommand, _ newer: RTFrame? = nil) -> Bool {
+      RTSurface.accepts(command, source: source, latest: newer ?? source)
+    }
+    for op in ["click", "rightClick", "doubleClick", "move"] {
+      precondition(allowed(.init(op: op, x: 40, y: 38)))
+      precondition(!allowed(.init(op: op, x: 41)))
+      precondition(!allowed(.init(op: op), frame(2, binding: UUID())))
+    }
+    let drag = RTCommand(op: "drag", x2: 40, y2: 38)
+    precondition(allowed(drag))
+    precondition(!allowed(drag, frame(2, pixel: (40,38,0,200))))
+    precondition(!allowed(drag, frame(2, pixel: (0,0,0,200))))
+    precondition(!allowed(.init(op: "drag", x2: Int.max)))
+    precondition(allowed(.init(op: "scroll", dx: -10, dy: 10)))
+    precondition(!allowed(.init(op: "scroll", dy: 11)))
+    precondition(!allowed(.init(op: "scroll")))
+    let literal = RTCommand(op: "typeText", text: "你好🙂")
+    precondition(allowed(literal))
+    precondition(!allowed(literal, frame(2, pixel: (40,38,0,200))))
+    precondition(!allowed(.init(op: "typeText", text: "x", modifiers: ["command"])))
+    precondition(allowed(.init(op: "pressKey", text: "Tab", modifiers: ["shift"])))
+    for key in ["Tab","Space","q","v","w"] {
+      precondition(!allowed(.init(op: "pressKey", text: key, modifiers: ["command"])))
+    }
+    precondition(!allowed(.init(op: "pressKey", text: "Up", modifiers: ["control"])))
+    precondition(!allowed(.init(op: "stop")))
     let copy = source
     precondition(source.sameCapture(as: copy))
     precondition(!source.sameCapture(as: frame(1)))
