@@ -179,7 +179,7 @@ def build(root, coords="auto"):
     lock = root / "selection.json"
     winner = json.loads(lock.read_text())["winner"] if lock.exists() else None
     if winner and (root/"clicks.csv").exists():
-        table={(r["run"],int(r["case"])):r for _,r in rows(root/"clicks.csv","run case input shown")}
+        table={(r["run"],int(r["case"])):r for _,r in rows(root/"clicks.csv","run case event shown")}
         for run,selected in by_run.items():
             for idx,case in selected.items():
                 r=table[run,idx]
@@ -192,8 +192,8 @@ def build(root, coords="auto"):
                         if e["kind"]!="move" or e["case"] not in selected:
                             continue
                         r=table[run,e["case"]]
-                        if str(e["source"])==r["source"] and float(r["shown"])<=e["input"]<=float(r["input"]):
-                            selected[e["case"]]["path"].append([round(1000*(e["input"]-float(r["input"])),2),
+                        if str(e["source"])==r["source"] and float(r["shown"])<=e["input"]<=float(r["event"]):
+                            selected[e["case"]]["path"].append([round(1000*(e["input"]-float(r["event"])),2),
                                                                round(e["x"],4),round(e["y"],4)])
     return dict(runs=RUNS, frames=frames, cases=cases, skipped=skipped,winner=winner)
 

@@ -28,7 +28,7 @@ def main(root):
             t=c[e['case']-1]
             if e['source']!=int(t['source']):continue
             motion.append(dict(run=run,case=e['case'],session=t['session'],x=e['x'],y=e['y'],
-                               time=e['input'],received=e['at'],ms_to_press=1000*(float(t['input'])-e['input'])))
+                               time=e['input'],received=e['at'],ms_to_press=1000*(float(t['event'])-e['input'])))
         for r in c:
             assert int(r['mask_diff'])==0
             small=float(r['screen_w'])/1920
