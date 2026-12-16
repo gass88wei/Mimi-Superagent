@@ -14,6 +14,7 @@ import AppKit
         let id: UInt32
         let title: String
         var displayID: CGDirectDisplayID? = nil
+        var workspace: [UInt32:Int32] = [:]
     }
     private let panel = NSWindow(contentRect: .zero, styleMask: [.titled, .closable],
                                  backing: .buffered, defer: false)
@@ -169,7 +170,7 @@ import AppKit
         func button(_ title: String, _ action: Selector) -> NSButton {
             NSButton(title: title, target: self, action: action)
         }
-        let row = NSStackView(views: [picker, button("刷新", #selector(refresh))])
+        let row = NSStackView(views: [picker, button("工作空间…", #selector(selectWorkspace)), button("刷新", #selector(refresh))])
         picker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         speechButton.target = self
         speechButton.action = #selector(startVoice)
@@ -177,7 +178,7 @@ import AppKit
         let actions = NSStackView(views: [button("开始", #selector(startText)),
             speechButton, button("取消", #selector(cancel))])
         let note = NSTextField(wrappingLabelWithString:
-            "可在所选窗口或整块显示器跨应用移动指针、点击、拖动、滚动、输入文字或按键。\n中文语音由本机 18766 端口识别，定稿后才操作，持续监听改口。\n操作不设次数或时长上限，直到完成、接管、授权失效或出错。\n手动输入即接管，也可点菜单栏 Mimi。恢复需重新授权并开始新会话。")
+            "可在所选窗口或整块显示器跨应用移动指针、点击、拖动、滚动、输入文字或按键。\n中文语音由本机 18766 端口识别，定稿后才操作，持续监听改口。\n操作不设次数或时长上限，直到完成、接管、授权失效或出错。\n工作空间模式允许在其他应用操作。菜单栏点人工接管或按 Esc 停止。其他模式手动输入即接管。恢复需重新授权并开始新会话。")
         let options = NSStackView(views: [remember, button("忘记", #selector(forget)), profile])
         let stack = NSStackView(views: [row, key, options, leaseInfo, goal, note, settings, consent, actions, info, transcript])
         stack.orientation = .vertical
@@ -230,10 +231,53 @@ import AppKit
         NSApp.activate()
     }
 
+    @objc private func selectWorkspace() {
+        let choices = windows()
+        let alert = NSAlert()
+        alert.messageText = "选择同一显示器上的任务窗口"
+        alert.informativeText = "只采集勾选的窗口。后台输入取决于应用支持。请勿同时编辑任务窗口。"
+        alert.addButton(withTitle:"使用所选窗口")
+        alert.addButton(withTitle:"取消")
+        let scroll = NSScrollView(frame:NSRect(x:0,y:0,width:420,height:240))
+        scroll.hasVerticalScroller = true
+        let document = NSView(frame:NSRect(x:0,y:0,width:394,height:max(240, CGFloat(choices.count)*26)))
+        let checks = choices.enumerated().map { i, choice in
+            let box = NSButton(checkboxWithTitle:choice.title, target:nil, action:nil)
+            box.frame = NSRect(x:0,y:document.frame.height-CGFloat(i+1)*26,width:390,height:25)
+            box.toolTip = choice.title
+            document.addSubview(box)
+            return box
+        }
+        scroll.documentView = document
+        document.scroll(NSPoint(x:0,y:document.frame.height))
+        alert.accessoryView = scroll
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let chosen = choices.indices.filter { checks[$0].state == .on }.map { choices[$0] }
+        let ids = Dictionary(uniqueKeysWithValues: chosen.map { ($0.id,$0.pid) })
+        guard !ids.isEmpty,
+              let rows = CGWindowListCopyWindowInfo(.optionOnScreenOnly,kCGNullWindowID) as? [[String:Any]]
+        else { status("请选择任务窗口"); return }
+        let frames = rows.compactMap { row -> CGRect? in
+            guard let id = row[kCGWindowNumber as String] as? UInt32, let pid = ids[id],
+                  row[kCGWindowOwnerPID as String] as? Int32 == pid,
+                  let data = row[kCGWindowBounds as String] as? NSDictionary else { return nil }
+            return CGRect(dictionaryRepresentation:data)
+        }
+        guard frames.count == ids.count, let display = NSScreen.screens.compactMap({
+            $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32
+        }).first(where: { id in frames.allSatisfy { CGDisplayBounds(id).contains($0) } })
+        else { status("请将任务窗口完整放在同一显示器上"); return }
+        let title = "工作空间 · " + String(ids.count) + " 个窗口 · " + chosen.map(\.title).joined(separator:" / ")
+        targets.append(Target(pid:0,id:0,title:title,displayID:display,workspace:ids))
+        picker.menu?.addItem(NSMenuItem(title:title,action:nil,keyEquivalent:""))
+        picker.selectItem(at:targets.count)
+        modeChanged()
+    }
+
     @objc private func modeChanged() {
         let index = picker.indexOfSelectedItem - 1
         let desktop = targets.indices.contains(index) && targets[index].displayID != nil
-        let scope = desktop ? "整块显示器画面并跨应用操作" : "所选窗口画面并仅在窗口内操作"
+        let scope = desktop && !targets[index].workspace.isEmpty ? "工作空间所选窗口画面并定向操作" : desktop ? "整块显示器画面并跨应用操作" : "所选窗口画面并仅在窗口内操作"
         consent.title = "允许向 DeepSeek 上传" + scope + "，持续至任务结束"
         changed()
     }
@@ -345,7 +389,7 @@ import AppKit
                 }
                 let session = RTProduct(pid: target.pid, windowID: target.id, key: secret, goal: text,
                     optical: false, expiry: expiry, environment: environment,
-                    toolsEnabled: true, displayID: target.displayID, emit: { [weak self] event in
+                    toolsEnabled: true, displayID: target.displayID, workspace: target.workspace, emit: { [weak self] event in
                         guard let self, self.epoch == token else { return }
                         let kind = event["kind"] as? String
                         if kind != "stopped" { self.optical?.ingest(event) }
@@ -427,7 +471,7 @@ import AppKit
             return result
         }
         let buttons = Set(titles(stack))
-        precondition(buttons.isSuperset(of: ["刷新", "忘记", "开始", "语音开始", "取消", "钥匙串记住 2 小时"]))
+        precondition(buttons.isSuperset(of: ["工作空间…", "刷新", "忘记", "开始", "语音开始", "取消", "钥匙串记住 2 小时"]))
         precondition(c.profile.itemTitles == ["启动默认", "快速 JPEG 544", "均衡 PNG 640", "精细 PNG 原尺寸"])
         let presets = [["full","544","jpeg"], ["full","640","png"], ["full","0","png"]]
         for (index, preset) in presets.enumerated() {
@@ -444,6 +488,11 @@ import AppKit
         c.consent.state = .on
         c.modeChanged()
         precondition(c.consent.state == .off && c.consent.title.contains("跨应用") && c.settings.stringValue.contains("High"))
+        c.targets[0].workspace = [10:101,20:102]
+        c.consent.state = .on
+        c.modeChanged()
+        precondition(c.consent.state == .off && c.consent.title.contains("工作空间所选窗口"))
+        precondition(!c.consent.title.contains("整块显示器"))
         c.picker.removeAllItems()
         c.targets = [Target(pid: 1, id: 1, title: "Fixture")]
         c.picker.addItems(withTitles: ["请选择可见窗口", "Fixture"])

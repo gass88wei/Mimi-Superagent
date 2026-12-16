@@ -27,15 +27,15 @@ struct RTSessionExpiry {
          optical: Bool, expiry: RTSessionExpiry? = nil,
          environment: [String: String] = ProcessInfo.processInfo.environment,
          toolsEnabled: Bool, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false,
-         gridOnly: Bool = false,
+         gridOnly: Bool = false, workspace: [UInt32:Int32] = [:],
          emit: @escaping ([String: Any]) -> Void,
          confirm: @escaping (Int, Int) async -> Bool,
          drained: @escaping () -> Void = {}) {
         self.expiry = expiry
         let observer = optical ? RTOptical(pid: pid, windowID: windowID, displayID: displayID) : nil
-        runtime = RTRuntime(surface: RTSurface(pid: pid, windowID: windowID, displayID: displayID, onDemand: onDemand, gridOnly: gridOnly),
+        runtime = RTRuntime(surface: RTSurface(pid: pid, windowID: windowID, displayID: displayID, onDemand: onDemand, gridOnly: gridOnly, workspace: workspace),
                             model: RTModel(key: key, environment: environment, toolsEnabled: toolsEnabled,
-                                           onDemand: onDemand, desktop: displayID != nil, gridOnly: gridOnly),
+                                           onDemand: onDemand, desktop: displayID != nil, gridOnly: gridOnly, workspace: !workspace.isEmpty),
                             goal: goal, emit: { event in
             observer?.ingest(event)
             if event["kind"] as? String == "stopped" { observer?.stop() }

@@ -566,7 +566,7 @@ final class RTModel: @unchecked Sendable {
     private var cancelled = false
 
     let high, onDemand: Bool
-    private let desktop: Bool
+    private let desktop, workspace: Bool
     let gridOnly: Bool
     // One transcript per RTProduct/RTModel, with a stable prefix. A goal
     // becomes history only when its owner reconciles a complete tool turn.
@@ -619,12 +619,13 @@ final class RTModel: @unchecked Sendable {
 
     init(key: String, environment: [String:String] = ProcessInfo.processInfo.environment,
          configuration: URLSessionConfiguration = .ephemeral, toolsEnabled: Bool = false,
-         legacyChat: Bool = false, onDemand: Bool = false, desktop: Bool = false, gridOnly: Bool = false) {
+         legacyChat: Bool = false, onDemand: Bool = false, desktop: Bool = false, gridOnly: Bool = false, workspace: Bool = false) {
         self.gridOnly = gridOnly
         self.toolsEnabled = toolsEnabled
         high = toolsEnabled && !legacyChat
         self.onDemand = onDemand
         self.desktop = desktop
+        self.workspace = workspace
         var env = environment
         if high {
             env["MIMI_RT_POLICY"] = "full"
@@ -851,7 +852,7 @@ final class RTModel: @unchecked Sendable {
     }
 
     private func highBody(goal: String, image: RTVisionImage, detail: String, observation: String?) throws -> Data {
-        let scope = desktop ? "selected desktop" : "bound window"
+        let scope = workspace ? "selected task windows only" : desktop ? "selected desktop" : "bound window"
         let allowDispatch = !gridOnly && !onDemand
         let prompt: String
         if gridOnly {
@@ -862,8 +863,10 @@ final class RTModel: @unchecked Sendable {
             """
         } else {
             let guidance = RTToolStream.guidance.replacingOccurrences(of: "bound window", with: scope)
-            let shortcuts = desktop ? "Keyboard commands apply to the focused window on the selected display." :
-                "For window-only input, use plain keys, Shift, Command+A/Z/arrow, Option+delete/arrow or Control+A/B/D/E/F. Do not switch apps or use clipboard shortcuts."
+            let windowKeys = "For window-only input, use plain keys, Shift, Command+A/Z/arrow, Option+delete/arrow or Control+A/B/D/E/F. Do not switch apps or use clipboard shortcuts."
+            let shortcuts = workspace
+                ? "Click the intended field first and wait for its next image. Keyboard input targets the last clicked task window only. " + windowKeys
+                : desktop ? "Keyboard commands apply to the focused window on the selected display." : windowKeys
             let dispatch = allowDispatch ? """
             Only for independent plain clicks on separate, stable controls in the same foreground window,
             set dispatch to independent. Each must be safe regardless of the other clicks' effects.

@@ -233,6 +233,9 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   private let pid: Int32
   private let windowID: UInt32
   private let displayID: CGDirectDisplayID?
+  private let workspace: [UInt32:Int32]
+  private var workspaceFrames = [UInt32:CGRect]() // frozen before starting capture
+  private var keyboardWindow: UInt32? // main thread, set by a directed click
   private let onDemand, gridOnly: Bool
   private var snapshotSource: (SCContentFilter, SCStreamConfiguration)?
   private var generation = 0
@@ -253,9 +256,10 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   // Main run loop only.
   private var tap: CFMachPort?
 
-  init(pid: Int32, windowID: UInt32, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false, gridOnly: Bool = false) {
+  init(pid: Int32, windowID: UInt32, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false, gridOnly: Bool = false, workspace: [UInt32:Int32] = [:]) {
     self.gridOnly = gridOnly
     self.displayID = displayID
+    self.workspace = workspace
     self.onDemand = onDemand
     self.pid = pid
     self.windowID = windowID
@@ -264,9 +268,9 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
 
   @MainActor private func monitor() throws {
     guard !lock.withLock({ closed }) else { throw SurfaceError.inactive }
-    let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
+    let types: [CGEventType] = workspace.isEmpty ? [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
       .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown,
-      .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+      .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged] : [.keyDown]
     let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
     guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
       options: .listenOnly, eventsOfInterest: mask, callback: { _, type, event, context in
@@ -274,7 +278,9 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
           surface.finish("monitor_lost")
         } else if event.getIntegerValueField(.eventSourceUserData) != surface.marker {
-          surface.finish("takeover")
+          if surface.workspace.isEmpty || (type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == 53) {
+            surface.finish("takeover")
+          }
         }
         return Unmanaged.passUnretained(event)
       }, userInfo: Unmanaged.passUnretained(self).toOpaque()),
@@ -296,6 +302,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       stopHandler = onStop
     }
     do {
+      guard workspace.isEmpty || (displayID != nil && !gridOnly) else { throw SurfaceError.configuration }
       try await monitor()
       let list = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
       let filter: SCContentFilter
@@ -303,11 +310,22 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       if let displayID {
         guard let display = list.displays.first(where: { $0.displayID == displayID }) else { throw SurfaceError.target }
         rect = CGDisplayBounds(displayID)
-        // The feedback HUD must never become evidence for the model.
-        let own = list.applications.filter { $0.processID == getpid() }
-        guard !own.isEmpty else { throw SurfaceError.target }
-        filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
-        if #available(macOS 14.2, *) { filter.includeMenuBar = true }
+        if !workspace.isEmpty {
+          let targets = list.windows.filter { window in
+            guard let owner = workspace[window.windowID], owner > 0, owner != getpid() else { return false }
+            return window.owningApplication?.processID == owner && rect.contains(window.frame)
+          }
+          guard targets.count == workspace.count else { throw SurfaceError.target }
+          workspaceFrames = Dictionary(uniqueKeysWithValues: targets.map { ($0.windowID,$0.frame) })
+          filter = SCContentFilter(display: display, including: targets)
+          if #available(macOS 14.2, *) { filter.includeMenuBar = false }
+        } else {
+          // The feedback HUD must never become evidence for the model.
+          let own = list.applications.filter { $0.processID == getpid() }
+          guard !own.isEmpty else { throw SurfaceError.target }
+          filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
+          if #available(macOS 14.2, *) { filter.includeMenuBar = true }
+        }
       } else {
         guard pid > 0, windowID != 0,
           let target = list.windows.first(where: { $0.windowID == windowID && $0.owningApplication?.processID == pid })
@@ -455,10 +473,49 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       (layer == 20 && bundle == "com.apple.dock"))
   }
 
+  // Preserve the display-space z order of the capture allowlist. A PID
+  // alone is insufficient when the same application owns another window.
+  private func workspaceWindows() -> [UInt32]? {
+    guard let rows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
+      as? [[String:Any]] else { return nil }
+    var ordered = [UInt32]()
+    for row in rows {
+      guard let id = row[kCGWindowNumber as String] as? UInt32, let owner = workspace[id] else { continue }
+      guard row[kCGWindowOwnerPID as String] as? Int32 == owner,
+            row[kCGWindowLayer as String] as? Int == 0,
+            (row[kCGWindowAlpha as String] as? Double ?? 0) > 0,
+            let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+            let area = CGRect(dictionaryRepresentation: bounds), workspaceFrames[id] == area else { return nil }
+      ordered.append(id)
+    }
+    return ordered.count == workspace.count ? ordered : nil
+  }
+
+  private func taskWindow(at point: CGPoint) -> UInt32? {
+    guard let id = workspaceWindows()?.first(where: { workspaceFrames[$0]?.contains(point) == true }),
+          let owner = workspace[id],
+          let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly,kCGNullWindowID) as? [[String:Any]]
+    else { return nil }
+    for row in list where row[kCGWindowOwnerPID as String] as? Int32 == owner {
+      guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+            let area = CGRect(dictionaryRepresentation:bounds) else { return nil }
+      if area.contains(point) { return row[kCGWindowNumber as String] as? UInt32 == id ? id : nil }
+    }
+    return nil
+  }
+
+  private func sendToTask(_ event: CGEvent, window: UInt32, owner: Int32, keyboard: Bool = false) {
+    if !keyboard {
+      event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value:Int64(window))
+      event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value:Int64(window))
+    }
+    event.postToPid(owner)
+  }
+
   // Front to back. Even a recognized display surface needs a separate mouse-down hit test.
   private func valid(_ rect: CGRect, at point: CGPoint? = nil, unobstructed: Bool = false) -> Bool {
     if let displayID {
-      return CGDisplayIsActive(displayID) != 0 && CGDisplayBounds(displayID) == rect &&
+      return (workspace.isEmpty || workspaceWindows() != nil) && CGDisplayIsActive(displayID) != 0 && CGDisplayBounds(displayID) == rect &&
         (point.map { rect.contains($0) } ?? true)
     }
     guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
@@ -546,7 +603,9 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   // AX does not expose a public CGWindowID. Require an unambiguous geometry
   // match and a focused child of the same AX window.
   @MainActor private func focused(_ rect: CGRect, matching expected: UInt32? = nil) -> AXUIElement? {
-    guard let pid = displayID == nil ? self.pid : NSWorkspace.shared.frontmostApplication?.processIdentifier,
+    let expected = workspace.isEmpty ? expected : (expected ?? keyboardWindow)
+    let taskPID = expected.flatMap { workspace[$0] }
+    guard let pid = workspace.isEmpty ? (displayID == nil ? self.pid : NSWorkspace.shared.frontmostApplication?.processIdentifier) : taskPID,
           pid > 0, pid != getpid() else { return nil }
     let app = AXUIElementCreateApplication(pid)
     func attribute(_ item: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -594,6 +653,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   // For pipelining only. An ordinary cross-app click is still possible on
   // the ordered path, but never treat a change of foreground window as independent.
   @MainActor private func foregroundWindow(at point: CGPoint) -> UInt32? {
+    if !workspace.isEmpty { return taskWindow(at:point) }
     let screen = NSPoint(x:point.x, y:CGDisplayBounds(CGMainDisplayID()).height-point.y)
     guard let id = UInt32(exactly:NSWindow.windowNumber(at:screen, belowWindowWithWindowNumber:0)), id > 0,
           let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
@@ -619,8 +679,9 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   @MainActor func keyboardGuard() -> @MainActor () -> Bool {
     let rect = lock.withLock { bounds }
     let initial = focused(rect)
+    let target = keyboardWindow
     return { [weak self] in
-      guard let self, let initial, let current = self.focused(rect) else { return false }
+      guard let self, target == self.keyboardWindow, let initial, let current = self.focused(rect) else { return false }
       return CFEqual(initial, current)
     }
   }
@@ -635,7 +696,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     }
     let (rect, ticket) = try lock.withLock {
       guard !closed, source.binding == binding, let latest,
-        Self.accepts(c, source: source, latest: latest, desktop: self.displayID != nil) else { throw SurfaceError.invalidClick }
+        Self.accepts(c, source: source, latest: latest, desktop: self.displayID != nil && self.workspace.isEmpty) else { throw SurfaceError.invalidClick }
       return (bounds, generation)
     }
     DispatchQueue.main.async { [self] in
@@ -647,6 +708,10 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       }
       let start = keyboard ? CGPoint(x: rect.midX, y: rect.midY) : point(c.x, c.y)
       let end = c.op == "drag" ? point(c.x2, c.y2) : start
+      let route = workspace.isEmpty ? nil : (keyboard ? keyboardWindow : taskWindow(at:start))
+      let owner = route.flatMap { workspace[$0] }
+      guard workspace.isEmpty || (owner != nil && (keyboard || taskWindow(at:end) == route))
+      else { completion(false,0); return }
       var batches = [[CGEvent]]()
       var cursor = c.text.unicodeScalars.startIndex
       func keyPacket() throws -> [CGEvent] {
@@ -654,7 +719,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
         let flags: CGEventFlags
         var units = [UniChar]()
         if c.op == "pressKey" {
-          guard let key = Self.key(c, desktop: self.displayID != nil) else { throw SurfaceError.target }
+          guard let key = Self.key(c, desktop: self.displayID != nil && self.workspace.isEmpty) else { throw SurfaceError.target }
           (code, flags) = key
         } else {
           code = 0
@@ -712,7 +777,8 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
             var began = 0.0
             func send(_ event: CGEvent) {
               event.setIntegerValueField(.eventSourceUserData, value: self.marker)
-              if self.displayID == nil { event.postToPid(self.pid) }
+              if let route, let owner { self.sendToTask(event,window:route,owner:owner,keyboard:keyboard) }
+              else if self.displayID == nil { event.postToPid(self.pid) }
               else { event.post(tap: .cghidEventTap) }
             }
             @MainActor func advance(_ index: Int) {
@@ -720,6 +786,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
               let p = CGPoint(x:start.x + (end.x-start.x)*t, y:start.y + (end.y-start.y)*t)
               let screen = CGPoint(x:p.x, y:CGDisplayBounds(CGMainDisplayID()).height-p.y)
               let validTarget = self.valid(rect, at:p, unobstructed:true) &&
+                (self.workspace.isEmpty || self.taskWindow(at:p) == route) &&
                 (self.displayID != nil || (NSWorkspace.shared.frontmostApplication?.processIdentifier == self.pid &&
                 NSWindow.windowNumber(at:screen, belowWindowWithWindowNumber:0) == Int(self.windowID)))
               let event: CGEvent? = index == 0 ? down : (try? mouse(.leftMouseDragged,p,1))
@@ -771,7 +838,8 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
         }
         for p in start == end ? [start] : [start,end] {
           let screen = NSPoint(x: p.x, y: CGDisplayBounds(CGMainDisplayID()).height - p.y)
-          guard rect.contains(p), self.valid(rect, at: p, unobstructed: keyboard || c.op == "drag"),
+          guard self.workspace.isEmpty || (keyboard ? self.keyboardWindow == route : self.taskWindow(at:p) == route),
+            rect.contains(p), self.valid(rect, at: p, unobstructed: keyboard || c.op == "drag"),
             self.displayID != nil || NSWindow.windowNumber(at: screen, belowWindowWithWindowNumber: 0) == Int(self.windowID)
           else { completion(false, first); return }
         }
@@ -787,7 +855,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
         let sent = self.lock.withLock {
           guard !self.closed, ticket == self.generation, let latest = self.latest else { return false }
           if index == 0 {
-            guard Self.accepts(c, source: source, latest: latest, desktop: self.displayID != nil) else { return false }
+            guard Self.accepts(c, source: source, latest: latest, desktop: self.displayID != nil && self.workspace.isEmpty) else { return false }
           } else {
             // Earlier chunks change pixels. Continue only in the same focused
             // element and capture geometry, never across a stream replacement.
@@ -797,7 +865,8 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
           if index == 0 { first = CACurrentMediaTime() }
           for event in packet {
             event.setIntegerValueField(.eventSourceUserData, value: self.marker)
-            if self.displayID == nil { event.postToPid(self.pid) }
+            if let route, let owner { self.sendToTask(event,window:route,owner:owner,keyboard:keyboard) }
+            else if self.displayID == nil { event.postToPid(self.pid) }
             else { event.post(tap: .cghidEventTap) }
           }
           return true
@@ -847,11 +916,21 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
           NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0) == Int(windowID)),
         clickWindow == nil || foregroundWindow(at:point) == clickWindow
       else { completion(false, 0); return }
+      let route = workspace.isEmpty ? nil : taskWindow(at:point)
+      let owner = route.flatMap { workspace[$0] }
+      guard workspace.isEmpty || (owner != nil && (clickWindow == nil || clickWindow == route))
+      else { completion(false,0); return }
       let time: Double = lock.withLock {
         guard !closed, ticket == generation, let latest, source.agrees(with: latest, x: x, y: y) else { return 0 }
         let at = CACurrentMediaTime()
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
+        if let route, let owner {
+          sendToTask(down,window:route,owner:owner)
+          sendToTask(up,window:route,owner:owner)
+          keyboardWindow = route
+        } else {
+          down.post(tap: .cghidEventTap)
+          up.post(tap: .cghidEventTap)
+        }
         return at
       }
       completion(time > 0, time)
