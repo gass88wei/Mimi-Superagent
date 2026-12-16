@@ -45,7 +45,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
   var v4Count = 0
   var timedDual = false
   func loadTrial() throws {
-    guard let base = v4?.appendingPathComponent(String(turn)) else { return }
+    guard let base = v4?.appendingPathComponent(String(timedDual ? turn % v4Count + 1 : turn)) else { return }
     let mask = try Data(contentsOf:base.appendingPathExtension("bits"))
     guard mask.count == 204804, let image = NSImage(contentsOf:base.appendingPathExtension("png")) else {
       throw CocoaError(.fileReadCorruptFile)

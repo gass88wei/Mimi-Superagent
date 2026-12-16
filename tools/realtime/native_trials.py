@@ -87,6 +87,8 @@ BOARD = [
     "aborted",
     "expired",
     "missing_window",
+    "bad_fixture",
+    "unscored_input",
     "capture_error",
     "no_frame",
 ]
