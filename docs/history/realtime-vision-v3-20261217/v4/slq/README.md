@@ -32,3 +32,5 @@ python3 tools/realtime/visual/v4/baseline.py "$ROOT" "$OUT"
 ```
 
 可显式追加 `--columns 1920` 做单独的坐标空间实验，F05 历史列仍保留原始值。回放禁止网络调用及输入投递。回退本次新增基线不影响冻结的 V4 文件。
+
+[后续 60 秒实机验证与逐击证据](dual60.md)
