@@ -312,7 +312,7 @@ private final class RTFrameSlot: @unchecked Sendable {
         actions.removeValue(forKey: point)
         observedCount += 1
         record(["kind": "feedback", "seq": action.frame.seq, "frame_seq": change.seq,
-                "shown": change.shown, "target_changed": true, "level": "L3"], action.version, id: action.request, action: action.id)
+                "shown": change.shown, "target_changed": true, "visual_feedback_observed": true, "level": "L3"], action.version, id: action.request, action: action.id)
         if barrier == point { finishFeedback(point, observed: true, action: action) }
     }
 

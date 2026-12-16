@@ -104,7 +104,8 @@ def clean(event, board=False):
         )
     )
     if kind == "network":
-        fields = {"seq", "at", "superseded", "http_status", "invalid_stream", *NETWORK}
+        fields = {"seq", "at", "superseded", "http_status", "invalid_stream", "completed_commands",
+                  "final_calls", "no_command", "output_mismatch", *NETWORK}
     else:
         fields.update(("model_ms", "decode_ms"))
     fields.update(
@@ -496,10 +497,12 @@ def metrics(board, runtime):
     for row in board:
         if row["kind"] == "down" and row["turn"] and row["correct"]:
             samples["l2_visible_to_down"].append((row["down"] - row["shown"]) * 1000)
-    delivered = sorted(row["down"] for row in groups["receipt"].values()
-                       if row.get("ok") and start <= row.get("down", -1) < end)
+    delivered = sorted(
+            (row["down"], row["at"]) for row in groups["receipt"].values()
+            if row.get("ok") and start <= row.get("down", -1) < end)
     for prev, current in itertools.pairwise(delivered):
-        span("action", "next_action", {"action": prev, "next_action": current})
+        span("receipt", "next_down", {"receipt": prev[1], "next_down": current[0]})
+        span("action", "next_action", {"action": prev[0], "next_action": current[0]})
     # Repeated requests on the identical observation and intent are a measurable
     # subset of repeated work. Missing provider usage must stay unknown.
     seen, repeated = set(), []

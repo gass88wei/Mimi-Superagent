@@ -333,6 +333,7 @@ extension ModelTests {
             let next = try body()
             precondition(next["model"] as? String == "deepseek-flash" && next["stream"] as? Bool == true)
             precondition((next["reasoning"] as? [String:String])?["effort"] == "high")
+            precondition(next["tool_choice"] as? String == "required")
             precondition(next["max_output_tokens"] as? Int == 8192 && next["thinking"] == nil)
             let tools = next["tools"] as! [[String:Any]]
             precondition(tools.count == 11 && tools.allSatisfy { $0["type"] as? String == "function" && $0["name"] != nil })
@@ -346,6 +347,20 @@ extension ModelTests {
             let fresh = try body()["input"] as! [[String:Any]]
             precondition(fresh.count == 1)
         }
+        let grid = RTModel(key:"dummy", toolsEnabled:true, gridOnly:true)
+        defer { grid.cancel() }
+        let request = try grid.makeRequest(goal:"fixture", width:8, height:4, base64:"AQ==")
+        let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String:Any]
+        let names = (body["tools"] as! [[String:Any]]).compactMap { $0["name"] as? String }
+        precondition(names == ["click","done","stop"] && body["tool_choice"] as? String == "required")
+        precondition(!(body["instructions"] as! String).contains("run_code"))
+        var empty = RTActionStream(width:8, height:4, wire:try RTWire(["MIMI_RT_API":"responses"]))
+        empty.items = RTResponseItems()
+        do {
+            _ = try empty.feed(Data("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n".utf8))
+            fatalError("empty response")
+        } catch {}
+        precondition(empty.diagnostics["no_command"] == 1 && empty.diagnostics["final_calls"] == 0)
         print("High Responses offline PASS")
     }
 }

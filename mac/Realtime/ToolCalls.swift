@@ -163,7 +163,7 @@ struct RTToolStream {
     ]
     private static let mods = ["command","control","option","shift"]
     static let guidance = """
-    Use function calls only, in execution order. At most 10 actions total including any final done or stop.
+    Use function calls only, in execution order. At most 10 actions per response including any final done or stop.
     Use latest screenshot pixels (integers 0..65535) in the bound window. Scroll dx/dy are lines -10..10,
     positive left/up, not both zero. Keys are single key names, modifiers optional unique command/control/option/shift.
     run_code requires code and a short nonempty description. Only semicolon-separated await window.method(...)
