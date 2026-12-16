@@ -222,7 +222,7 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["unique_requests"], 2)
         self.assertEqual(result["accuracy"], 0.5)
         self.assertEqual(result["accuracy_including_unfinished"], 1 / 3)
-        self.assertEqual(result["receipt_overlap"], 1)
+        self.assertEqual(result["receipt_dispatch_overlap"], 1)
         self.assertAlmostEqual(result["segments_ms"]["post_to_down"]["mean"], 100)
         self.assertEqual(metrics(BOARD, ROWS[:-1])["missing_receipts"], 1)
         with self.assertRaises(ValueError):

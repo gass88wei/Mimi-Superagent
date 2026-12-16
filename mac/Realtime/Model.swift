@@ -699,7 +699,14 @@ final class RTModel: @unchecked Sendable {
             throw RTModelError.rejected
         }
         let path = wire.responses ? "responses" : "chat/completions"
+        #if MIMI_PIPELINE_LOOPBACK && MIMI_FRAME_TESTS
+        // Dedicated offline binary. Fail closed: no production key or remote address.
+        guard key == "fixture", let port = UInt16(ProcessInfo.processInfo.environment["MIMI_FIXTURE_PORT"] ?? ""),
+              port > 0 else { throw RTModelError.rejected }
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/" + path)!)
+        #else
         var request = URLRequest(url: URL(string: "https://api.deepseek.com/" + path)!)
+        #endif
         request.httpMethod = "POST"
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

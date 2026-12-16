@@ -1,5 +1,5 @@
 // Production Runtime -> HighLoop -> Model -> Ingress + URLSession. Only the
-// provider and physical surface are replaced. No API key, GUI or network I/O.
+// provider and physical surface are replaced. No real API key or GUI. Optional loopback-only transport.
 import Foundation
 import QuartzCore
 
@@ -85,33 +85,63 @@ private final class HeldResponse: URLProtocol {
         }
     }
 
+    static func coalescing() {
+        let binding = UUID()
+        func frame(_ seq: Int, _ rgb: UInt8) -> RTFrame {
+            .fixture(
+                seq: seq, shown: Double(seq), width: 1, height: 1,
+                binding: binding, stride: 4, pixels: Data([rgb, rgb, rgb, 255]))
+        }
+        let slot = RTFrameSlot()
+        slot.watch(frame(1, 100))
+        precondition(slot.offer(frame(2, 104)))
+        precondition(!slot.offer(frame(3, 102)))
+        precondition(!slot.offer(frame(4, 100)))
+        let result = slot.takeBurst()
+        precondition(result?.frame.seq == 4 && result?.conflict == true)
+        precondition(slot.offer(frame(5, 102)))
+        precondition(!slot.offer(frame(6, 100)))
+        precondition(slot.takeBurst()?.conflict == false)
+    }
+
     static func main() async throws {
+        coalescing()
         let watchdog = Task.detached {
             try await Task.sleep(for: .seconds(10))
             fatalError("transport did not dispatch while predecessor held")
         }
         defer { watchdog.cancel() }
         let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [HeldResponse.self]
+        #if MIMI_PIPELINE_LOOPBACK
+            config.connectionProxyDictionary = [:]
+        #else
+            config.protocolClasses = [HeldResponse.self]
+        #endif
         let surface = RecordedSurface()
         let model = RTModel(key: "fixture", environment: [:], configuration: config, toolsEnabled: true)
         var rows = [[String: Any]]()
-        var requests = HeldResponse.requests.stream.makeAsyncIterator()
+        #if !MIMI_PIPELINE_LOOPBACK
+            var requests = HeldResponse.requests.stream.makeAsyncIterator()
+        #endif
         let session = RTRuntime(
             surface: surface, model: model, goal: "test", emit: { rows.append($0) },
             confirm: { _, _ in true })
         try await session.start()
         surface.show(1)
-        let parent = await requests.next()!
-        parent.click(20)
+        #if !MIMI_PIPELINE_LOOPBACK
+            let parent = await requests.next()!
+            parent.click(20)
+        #endif
         await until { surface.posts == [20] }
         let down = CACurrentMediaTime()
         await until { CACurrentMediaTime() > down }
         surface.show(2)
         // The only way to open either gate is to reach the second HTTP handler.
-        let child = await requests.next()!
-        child.click(80)
-        child.complete()
+        #if !MIMI_PIPELINE_LOOPBACK
+            let child = await requests.next()!
+            child.click(80)
+            child.complete()
+        #endif
         func has(_ kind: String, _ id: Int) -> Bool {
             rows.contains { $0["kind"] as? String == kind && $0["request_id"] as? Int == id }
         }
@@ -120,7 +150,12 @@ private final class HeldResponse: URLProtocol {
         surface.callbacks[0](true, down)
         await until { has("receipt", 1) }
         precondition(surface.posts == [20] && !has("promoted", 2))
-        parent.complete()
+        #if MIMI_PIPELINE_LOOPBACK
+            print("release-parent")
+            fflush(stdout)
+        #else
+            parent.complete()
+        #endif
         await until { surface.posts == [20, 80] && has("network", 1) }
         precondition(has("reconciled", 1) && has("promoted", 2))
         surface.callbacks[1](true, CACurrentMediaTime())

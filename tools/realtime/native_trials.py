@@ -703,8 +703,8 @@ def metrics(board, runtime):
         per_hit=hits,
         frames_during_decision=concurrent(decisions),
         frames_during_pending_receipt=concurrent(pending),
-        receipt_overlap=overlap,
-        receipt_pairs=eligible,
+        receipt_dispatch_overlap=overlap,
+        receipt_dispatch_pairs=eligible,
         missing_receipts=missing,
         failed_receipts=failed,
         segments_ms={

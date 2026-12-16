@@ -77,6 +77,7 @@ import QuartzCore
     private let confirm: (Int, Int) async -> Bool
     private let emit: ([String: Any]) -> Void
     private let drain: () -> Void
+    private let watch: (RTFrame?) -> Void
     private let register: (Int, Int, Int) -> Void
     private let end: (String) -> Void
     private let settled: () -> Void
@@ -103,7 +104,7 @@ import QuartzCore
 
     init(
         model: RTModel, surface: any RTInputSurface, confirm: @escaping (Int, Int) async -> Bool,
-        emit: @escaping ([String: Any]) -> Void, drain: @escaping () -> Void,
+        emit: @escaping ([String: Any]) -> Void, drain: @escaping () -> Void, watch: @escaping (RTFrame?) -> Void,
         register: @escaping (Int, Int, Int) -> Void, settled: @escaping () -> Void,
         end: @escaping (String) -> Void
     ) {
@@ -112,6 +113,7 @@ import QuartzCore
         self.confirm = confirm
         self.emit = emit
         self.drain = drain
+        self.watch = watch
         self.register = register
         self.end = end
         self.settled = settled
@@ -147,6 +149,7 @@ import QuartzCore
     private func discardSuccessor() {
         if let child = successor {
             successor = nil
+            watch(nil)
             child.cancel()
             log("cancellation", child)
         }
@@ -161,6 +164,7 @@ import QuartzCore
     }
 
     private func invalidate() {
+        watch(nil)
         discardSuccessor()
         if let old = owner {
             owner = nil
@@ -262,6 +266,7 @@ import QuartzCore
     private func launch(_ sample: RTFrame, after parent: Turn? = nil, note: String? = nil) {
         requestID += 1
         let id = requestID
+        watch(parent == nil ? nil : sample)
         let check: @MainActor () -> Bool
         if model.gridOnly { check = { true } } else { check = surface.keyboardGuard() }
         let turn = Turn(id, revision, sample, goal, focus: check)
@@ -470,6 +475,7 @@ import QuartzCore
     private func park(_ turn: Turn, on sample: RTFrame) {
         turn.cancel()
         owner = nil
+        watch(nil)
         parked = sample
         log("waiting_for_frame", turn)
         if model.gridOnly && frame?.changed(from: sample) != true {
@@ -587,6 +593,7 @@ import QuartzCore
             end("post_failed")
             return
         }
+        watch(nil)
         turn.cursor += 1
         turn.last = input
         turn.childAttempted = false

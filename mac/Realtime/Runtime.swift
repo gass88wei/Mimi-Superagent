@@ -2,11 +2,17 @@ import Foundation
 import QuartzCore
 
 @available(macOS 14.0, *)
-private final class RTFrameSlot: @unchecked Sendable {
+final class RTFrameSlot: @unchecked Sendable {
     private let lock = NSLock()
     private var frame: RTFrame?
     private var closed = false
     private var overwrittenChange = false
+    private var delivered: RTFrame?
+    private var prediction: RTFrame?
+
+    func watch(_ source: RTFrame?) {
+        lock.withLock { if !closed { prediction = source } }
+    }
 
     // Only the empty-to-full transition queues a main-thread drain.
     func offer(_ next: RTFrame) -> Bool {
@@ -15,7 +21,11 @@ private final class RTFrameSlot: @unchecked Sendable {
             let schedule = frame == nil
             // Retain evidence of an intervening scene even when the latest
             // sample returns to the predicted image before MainActor drains.
-            if let frame, !overwrittenChange { overwrittenChange = next.changed(from:frame) }
+            if let frame, !overwrittenChange, let fixed = prediction ?? delivered {
+                // Adjacent frames can be within RGB tolerance even if an
+                // intermediate one differs materially from the fixed source.
+                overwrittenChange = frame.changed(from: fixed)
+            }
             frame = next
             return schedule
         }
@@ -25,6 +35,7 @@ private final class RTFrameSlot: @unchecked Sendable {
         lock.withLock {
             guard let value = frame else { return nil }
             frame = nil
+            delivered = value
             defer { overwrittenChange = false }
             return (value, overwrittenChange)
         }
@@ -35,6 +46,8 @@ private final class RTFrameSlot: @unchecked Sendable {
     func close() {
         lock.withLock {
             closed = true
+            delivered = nil
+            prediction = nil
             frame = nil
         }
     }
@@ -100,6 +113,7 @@ extension RTSurface: RTInputSurface {}
     private lazy var live = RTHighLoop(
         model: model, surface: surface, confirm: confirm, emit: emit,
         drain: { [weak self] in self?.drainFrame() },
+        watch: { [weak self] in self?.slot.watch($0) },
         register: { [weak self] id, seq, revision in
             guard let self else { return }
             self.reports[id] = (seq, revision)
