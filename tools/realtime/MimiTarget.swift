@@ -43,6 +43,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
   var traceDirectory: URL?
   var v4: URL?
   var v4Count = 0
+  var timedDual = false
   func loadTrial() throws {
     guard let base = v4?.appendingPathComponent(String(turn)) else { return }
     let mask = try Data(contentsOf:base.appendingPathExtension("bits"))
@@ -101,7 +102,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     let i = y * CVPixelBufferGetBytesPerRow(image) + x * 4
     guard pix[i] > 205 && pix[i + 1] > 110 && pix[i + 2] < 155 else { return }
     shown = stamp
-    if turn == 1 && shapes.isEmpty {
+    if turn == 1 && (shapes.isEmpty || timedDual) {
       deadline = stamp + 60
       DispatchQueue.main.asyncAfter(deadline: .now() + max(0, self.deadline - CACurrentMediaTime()))
       { self.finish("complete") }
@@ -230,6 +231,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     if traceDirectory != nil { writer.sync {} }
     emit(why, ["hits": hits, "misses": misses, "turn": turn, "deadline": deadline])
     if why == "complete" {
+      if timedDual { window?.orderOut(nil) }
       drawTile(-1)
       DispatchQueue.main.asyncAfter(deadline: .now() + 3) { NSApp.terminate(nil) }
     } else {
@@ -241,7 +243,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     turn += 1
     shown = 0
     if v4 != nil {
-      guard turn <= v4Count else { finish("complete"); return }
+      guard timedDual || turn <= v4Count else { finish("complete"); return }
       do { try loadTrial() } catch { finish("bad_fixture"); return }
       drawTile(turn)
       return
@@ -284,7 +286,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     NSColor(srgbRed: 0.10, green: 0.12, blue: 0.17, alpha: 1).setFill()
     bounds.fill()
     if v4 != nil || !shapes.isEmpty {
-      if !finished && turn > 0 && !shapes.isEmpty {
+      if !finished && (timedDual || turn > 0) && !shapes.isEmpty {
         shapes[currentShape].image.draw(in:bounds,from:.zero,operation:.copy,fraction:1,respectFlipped:true,hints:nil)
       }
       return
@@ -320,6 +322,14 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
         blue = (shapes[0].mask[4+i/8] & (128 >> (i%8))) != 0
       } else {
         blue = shapes[turn-1].mask[(Int(p.y)*640+Int(p.x))*4] > 205
+      }
+      if timedDual {
+        emit("down",["turn":turn,"x":p.x,"y":p.y,"correct":blue,"shown":shown,"down":now,"input":event.timestamp])
+        if turn > 0 {
+          if blue { hits += 1 } else { misses += 1 }
+        }
+        if blue { next() }
+        return
       }
       if blue { hits += 1 } else { misses += 1 }
       if traceDirectory != nil { traceEvent(event,kind:"input_source") }
@@ -390,6 +400,15 @@ window.title = "Mimi Visual Reaction"
 let board = Board(frame: NSRect(origin: .zero, size: rect.size))
 board.seed = UInt64(CommandLine.arguments[1])!
 let mode = CommandLine.arguments.dropFirst(2).first
+if mode == "--dual60" {
+  guard CommandLine.arguments.count == 4 else { exit(2) }
+  let dir=URL(fileURLWithPath:CommandLine.arguments[3])
+  let count=try FileManager.default.contentsOfDirectory(atPath:dir.path).filter{$0.hasSuffix(".bits")}.count
+  guard count>1 else { exit(2) }
+  board.v4=dir
+  board.v4Count=count
+  board.timedDual=true
+}
 if mode == "--trace-shapes" || mode == "--v4" {
   guard CommandLine.arguments.count == 6,
         let n=Int(CommandLine.arguments[4]), n>0 else { exit(2) }

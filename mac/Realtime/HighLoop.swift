@@ -748,12 +748,12 @@ import QuartzCore
         feedback[input.id] = input
         report(
             "post", input,
-            [
+            (command.spatial ?? [:]).reduce(into:[String:Any]()) { $0[$1.key]=$1.value }.merging([
                 "x": command.x, "y": command.y, "op": command.op,
                 "independent": command.independentClick, "sealed": command.dispatch == "independent_last",
                 "scope_verified": window != nil, "pipelined": pipelined, "early": closing != nil,
                 "x2": command.x2, "y2": command.y2, "at": input.posted, "ordinal": turn.cursor - 1,
-            ])
+            ]) { _,new in new })
         kick()
     }
 

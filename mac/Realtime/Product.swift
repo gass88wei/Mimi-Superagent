@@ -28,7 +28,7 @@ struct RTSessionExpiry {
          environment: [String: String] = ProcessInfo.processInfo.environment,
          toolsEnabled: Bool, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false,
          gridOnly: Bool = false, grounding: Bool = false, workspace: [UInt32:Int32] = [:],
-         effort: RTModel.Effort = .high,
+         effort: RTModel.Effort = .high, spatial: RTModel.SpatialResolver? = nil,
          emit: @escaping ([String: Any]) -> Void,
          confirm: @escaping (Int, Int) async -> Bool,
          drained: @escaping () -> Void = {}) {
@@ -36,7 +36,7 @@ struct RTSessionExpiry {
         let observer = optical ? RTOptical(pid: pid, windowID: windowID, displayID: displayID) : nil
         runtime = RTRuntime(surface: RTSurface(pid: pid, windowID: windowID, displayID: displayID, onDemand: onDemand, gridOnly: gridOnly, grounding: grounding, workspace: workspace),
                             model: RTModel(key: key, environment: environment, toolsEnabled: toolsEnabled,
-                                           onDemand: onDemand, desktop: displayID != nil, gridOnly: gridOnly, workspace: !workspace.isEmpty, effort: effort),
+                                           onDemand: onDemand, desktop: displayID != nil, gridOnly: gridOnly, workspace: !workspace.isEmpty, effort: effort, spatial:spatial),
                             goal: goal, emit: { event in
             observer?.ingest(event)
             if event["kind"] as? String == "stopped" { observer?.stop() }
@@ -103,7 +103,7 @@ struct RTSessionExpiry {
         var values: [String: String] = [:]
         while let name = args.popFirst() {
             switch name {
-            case "--grounding", "--realtime-native", "--key-stdin", "--key-lease", "--benchmark-grid", "--native-tools", "--on-demand":
+            case "--slq", "--grounding", "--realtime-native", "--key-stdin", "--key-lease", "--benchmark-grid", "--native-tools", "--on-demand":
                 guard flags.insert(name).inserted else { exit(2) }
             case "--pid", "--window", "--effort":
                 guard values[name] == nil, let value = args.popFirst() else { exit(2) }
@@ -138,15 +138,21 @@ struct RTSessionExpiry {
 
         let grounding = flags.contains("--grounding")
         guard !grounding || flags.contains("--native-tools") else { exit(2) }
+        var spatial: RTModel.SpatialResolver?
+        if flags.contains("--slq") {
+            guard grounding, !flags.contains("--on-demand"),
+                  let target=RTDualTarget(pid:pid,windowID:id) else { exit(2) }
+            spatial = { frame, prior in target.resolve(frame,previous:prior) }
+        }
         let product = RTProduct(pid: pid, windowID: id, key: key,
-            goal: grounding
+            goal: spatial != nil ? "Click each new blue target once. Use click_blue_target and let the host handle timing." : grounding
                 ? "Click the center of the bright blue square whenever it changes position. Only click inside the task window. The host handles timing."
                 : flags.contains("--native-tools")
                 ? "Click the center of the bright blue square in the 16x16 grid whenever it changes position. Use only mouse clicks inside the grid. The host handles timing."
                 : "Click the center of the single bright blue square on this 16 by 16 grid. Output a click in image pixel coordinates.",
             optical: false, expiry: expiry,
             toolsEnabled: flags.contains("--native-tools"), onDemand: flags.contains("--on-demand"),
-            gridOnly: true, grounding: grounding, effort: effort, emit: write,
+            gridOnly: true, grounding: grounding, effort: effort, spatial: spatial, emit: write,
             confirm: { _, _ in !target.isTerminated }, drained: {
                 // Queue exit behind every event, including metrics delivered after stopped.
                 let status = exitStatus

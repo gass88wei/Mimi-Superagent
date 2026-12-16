@@ -133,6 +133,8 @@ def clean(event, board=False):
             "model_mismatch",
         ]
     )
+    if kind == "post":
+        fields.update("slq_x slq_y slq_ox slq_oy slq_side slq_columns slq_a slq_b slq_history slq_holes slq_extract_ms slq_solve_ms".split())
     if not board:
         fields.update(COUNTERS, EXTRA_MARKS, FLAGS, MARKS, {"request_id", "action_id"})
     if board:
@@ -873,7 +875,7 @@ def early_stop(board, runtime):
     return None
 
 
-async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=False, native_tools=False, on_demand=False, grounding=None, effort="high"):
+async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=False, native_tools=False, on_demand=False, grounding=None, effort="high", dual60=None):
     validate_key(key, key_lease)
     env = dict(os.environ)
     env.pop("DEEPSEEK_API_KEY", None)
@@ -930,7 +932,9 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
         ):
             try:
                 target_proc = await launch(
-                    str(target), str(seed), *([f"--{grounding}"] if grounding else []), stdin=asyncio.subprocess.DEVNULL
+                    str(target), str(seed), *(["--dual60", str(dual60)] if dual60 else
+                                              [f"--{grounding}"] if grounding else []),
+                    stdin=asyncio.subprocess.DEVNULL
                 )
                 async with asyncio.timeout(20):
                     await read(target_proc, board, bf, "visible")
@@ -960,7 +964,7 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
                 str(ready["window"]),
                 "--key-lease" if key_lease else "--key-stdin",
                 "--benchmark-grid",
-                *(["--grounding"] if grounding else []),
+                *(["--grounding","--slq"] if dual60 else ["--grounding"] if grounding else []),
                 stdin=asyncio.subprocess.DEVNULL if key_lease else asyncio.subprocess.PIPE,
             )
             observer = asyncio.create_task(observe(mimi, usage))
@@ -1030,7 +1034,7 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
         await asyncio.gather(*(shutdown(proc) for proc in processes))
 
 
-async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds: list[int], overrides=None, *, key_lease=False, native_tools=False, on_demand=False, grounding=None, effort="high"):
+async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds: list[int], overrides=None, *, key_lease=False, native_tools=False, on_demand=False, grounding=None, effort="high", dual60=None):
     validate_key(key, key_lease)
     if not seeds or any(not 0 <= seed < 2**64 for seed in seeds):
         raise ValueError("expected UInt64 seeds")
@@ -1054,13 +1058,16 @@ async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds:
         folder.mkdir(parents=True, exist_ok=False)
         try:
             summary = await trial(key, app, target, folder, seed, overrides, key_lease=key_lease,
-                                  native_tools=native_tools, on_demand=on_demand, grounding=grounding, effort=effort)
+                                  native_tools=native_tools, on_demand=on_demand, grounding=grounding, effort=effort, dual60=dual60)
             summary.setdefault("status", "PASS")
         except RoundFailure as exc:
             summary = {"status": "FAIL", "error": str(exc)}
         except Exception as exc:  # noqa: BLE001 - Record only the exception type and stop without retry.
             summary = {"status": "FAIL", "error": type(exc).__name__}
         if native_tools:
+            if dual60:
+                summary["mode"] = "dual60"
+                summary["stimuli"] = "prebuilt"
             summary["native_tools_requested"] = True
             # Status describes scoring only. Do not promote a hit or a CI
             # success to acceptance of the parallel architecture.
@@ -1098,8 +1105,14 @@ def main():
     parser.add_argument("--compare-high", action="store_true", help="Paired AB/BA High on identical seeds")
     parser.add_argument("--grounding", choices=["fixed","moving"], help="Use off-grid targets and native capture")
     parser.add_argument("--vision-edge", type=int, default=0, help="Optional encoder long edge for grounding only")
+    parser.add_argument("--dual60", type=Path, help="Directory of dual-lobe targets. Use live pixel SLQ and semantic click calls.")
     parser.add_argument("--effort", choices=["high","low","none"], help="DeepSeek Responses reasoning effort")
     args = parser.parse_args()
+    if args.dual60:
+        if args.grounding or args.compare_high or args.vision_edge:
+            parser.error("--dual60 runs independently of other comparisons")
+        args.native_tools = True
+        args.effort = args.effort or "none"
     if args.effort and args.compare_high:
         parser.error("--compare-high always uses high effort")
     if args.effort:
@@ -1114,6 +1127,8 @@ def main():
     options = vars(args)
     if not args.effort:
         options.pop("effort")
+    if not args.dual60:
+        options.pop("dual60")
     paired = options.pop("compare_high")
     edge = options.pop("vision_edge")
     if args.grounding:

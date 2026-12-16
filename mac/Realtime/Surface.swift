@@ -129,6 +129,10 @@ struct RTFrame: @unchecked Sendable {
     }
   }
 
+  func withBGRA(_ body: (UnsafeBufferPointer<UInt8>,Int) -> Void) {
+    pixels.withUnsafeBytes { body($0.bindMemory(to:UInt8.self),stride) }
+  }
+
   func cgImage() throws -> CGImage {
     guard let provider = CGDataProvider(data: pixels as CFData),
       let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
@@ -706,7 +710,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
             motion: @escaping @MainActor (Double, Double, String, Double) -> Void = { _,_,_,_ in },
             completion: @escaping (Bool, Double) -> Void) throws {
     if c.op == "click" && c.modifiers.isEmpty {
-      try plainClick(x:c.x, y:c.y, source:source, clickWindow:clickWindow, completion:completion)
+      try plainClick(x:c.x, y:c.y, source:source, clickWindow:clickWindow, spatial:c.spatial, completion:completion)
       return
     }
     let (rect, ticket) = try lock.withLock {
@@ -902,6 +906,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   // Both scopes post a complete down/up pair before returning on MainActor.
   // Desktop clicks use global Quartz coordinates, without a synthetic window ID.
   private func plainClick(x: Int, y: Int, source: RTFrame, clickWindow: UInt32?,
+                          spatial: [String:Double]? = nil,
                           completion: @escaping (Bool, Double) -> Void) throws {
     let (rect, ticket) = try lock.withLock {
       guard !closed, source.binding == binding, let latest, source.agrees(with: latest, x: x, y: y)
@@ -910,8 +915,18 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     }
     let send: @MainActor () -> Void = { [self] in
       guard let rect = taskBounds(rect) else { completion(false,0); return }
-      let point = CGPoint(x: rect.minX + (CGFloat(x) + 0.5) * rect.width / CGFloat(source.width),
-        y: rect.minY + (CGFloat(y) + 0.5) * rect.height / CGFloat(source.height))
+      let point: CGPoint
+      if let spatial {
+        guard gridOnly, grounding, !desktop, spatial["slq_ox"] == rect.minX, spatial["slq_oy"] == rect.minY,
+              let px=spatial["slq_x"], let py=spatial["slq_y"],
+              floor(px*Double(source.width)/rect.width)==Double(x),
+              floor(py*Double(source.height)/rect.height)==Double(y)
+        else { completion(false,0); return }
+        point=CGPoint(x:rect.minX+px,y:rect.minY+py)
+      } else {
+        point=CGPoint(x:rect.minX+(CGFloat(x)+0.5)*rect.width/CGFloat(source.width),
+                      y:rect.minY+(CGFloat(y)+0.5)*rect.height/CGFloat(source.height))
+      }
       guard rect.contains(point),
         let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
         let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
@@ -937,7 +952,8 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       guard workspace.isEmpty || (owner != nil && (clickWindow == nil || clickWindow == route))
       else { completion(false,0); return }
       let time: Double = lock.withLock {
-        guard !closed, ticket == generation, let latest, source.agrees(with: latest, x: x, y: y) else { return 0 }
+        guard !closed, ticket == generation, let latest, source.agrees(with: latest, x: x, y: y),
+              spatial == nil || !latest.changed(from:source) else { return 0 }
         let at = CACurrentMediaTime()
         if let route, let owner {
           sendToTask(down,window:route,owner:owner)

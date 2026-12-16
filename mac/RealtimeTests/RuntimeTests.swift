@@ -19,6 +19,7 @@ struct RTCommand: Sendable, Equatable {
     var x = 0, y = 0, x2 = 0, y2 = 0, dx = 0, dy = 0
     var text = "", modifiers = [String](), callID = ""
     var dispatch: String? = nil
+    var spatial: [String:Double]? = nil
     var independentClick: Bool {
         op == "click" && modifiers.isEmpty && (dispatch == "independent" || dispatch == "independent_last")
     }
