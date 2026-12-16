@@ -236,7 +236,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   private let workspace: [UInt32:Int32]
   private var workspaceFrames = [UInt32:CGRect]() // frozen before starting capture
   private var keyboardWindow: UInt32? // main thread, set by a directed click
-  private let onDemand, gridOnly: Bool
+  private let onDemand, gridOnly, grounding: Bool
   private var snapshotSource: (SCContentFilter, SCStreamConfiguration)?
   private var generation = 0
   private let binding = UUID()
@@ -256,8 +256,9 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   // Main run loop only.
   private var tap: CFMachPort?
 
-  init(pid: Int32, windowID: UInt32, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false, gridOnly: Bool = false, workspace: [UInt32:Int32] = [:]) {
+  init(pid: Int32, windowID: UInt32, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false, gridOnly: Bool = false, grounding: Bool = false, workspace: [UInt32:Int32] = [:]) {
     self.gridOnly = gridOnly
+    self.grounding = gridOnly && grounding
     self.displayID = displayID
     self.workspace = workspace
     self.onDemand = onDemand
@@ -337,7 +338,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       let config = SCStreamConfiguration()
       // The independent board scores in its 640-point coordinates. Everywhere
       // else retain the native capture resolution until explicit user scaling.
-      let scale: CGFloat = gridOnly ? 1 : CGFloat(filter.pointPixelScale)
+      let scale: CGFloat = gridOnly && !grounding ? 1 : CGFloat(filter.pointPixelScale)
       guard scale.isFinite, scale > 0 else { throw SurfaceError.configuration }
       config.width = max(1, Int((rect.width * scale).rounded()))
       config.height = max(1, Int((rect.height * scale).rounded()))
@@ -359,7 +360,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       timer.schedule(deadline: .now(), repeating: .milliseconds(250))
       timer.setEventHandler { [weak self] in
         guard let self else { return }
-        if !self.valid(rect) { self.finish("target_lost") }
+        if self.grounding ? self.taskBounds(rect) == nil : !self.valid(rect) { self.finish("target_lost") }
       }
       timer.resume()
       let cancelled = lock.withLock {
@@ -510,6 +511,20 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value:Int64(window))
     }
     event.postToPid(owner)
+  }
+
+  // The benchmark may translate its own window only between targets.
+  // Read its current origin immediately before mapping a local click.
+  // valid(_:at:) repeats the bounds and occlusion check before posting.
+  private func taskBounds(_ original: CGRect) -> CGRect? {
+    guard grounding else { return original }
+    guard let row = (CGWindowListCopyWindowInfo(.optionIncludingWindow,windowID) as? [[String:Any]])?.first,
+          row[kCGWindowNumber as String] as? UInt32 == windowID,
+          row[kCGWindowOwnerPID as String] as? Int32 == pid,
+          row[kCGWindowIsOnscreen as String] as? Bool == true,
+          let data = row[kCGWindowBounds as String] as? NSDictionary,
+          let area = CGRect(dictionaryRepresentation:data), area.size == original.size else { return nil }
+    return area
   }
 
   // Front to back. Even a recognized display surface needs a separate mouse-down hit test.
@@ -894,6 +909,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       return (bounds, generation)
     }
     let send: @MainActor () -> Void = { [self] in
+      guard let rect = taskBounds(rect) else { completion(false,0); return }
       let point = CGPoint(x: rect.minX + (CGFloat(x) + 0.5) * rect.width / CGFloat(source.width),
         y: rect.minY + (CGFloat(y) + 0.5) * rect.height / CGFloat(source.height))
       guard rect.contains(point),

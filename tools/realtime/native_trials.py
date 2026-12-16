@@ -140,6 +140,8 @@ def clean(event, board=False):
             [
                 "pid",
                 "window",
+                "center_x", "center_y", "origin_x", "origin_y", "size_pt",
+                "screen_w", "screen_h", "scale", "moving",
                 "points",
                 "pixels",
                 "turn",
@@ -871,7 +873,7 @@ def early_stop(board, runtime):
     return None
 
 
-async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=False, native_tools=False, on_demand=False):
+async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=False, native_tools=False, on_demand=False, grounding=None):
     validate_key(key, key_lease)
     env = dict(os.environ)
     env.pop("DEEPSEEK_API_KEY", None)
@@ -928,7 +930,7 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
         ):
             try:
                 target_proc = await launch(
-                    str(target), str(seed), stdin=asyncio.subprocess.DEVNULL
+                    str(target), str(seed), *([f"--{grounding}"] if grounding else []), stdin=asyncio.subprocess.DEVNULL
                 )
                 async with asyncio.timeout(20):
                     await read(target_proc, board, bf, "visible")
@@ -957,6 +959,7 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
                 str(ready["window"]),
                 "--key-lease" if key_lease else "--key-stdin",
                 "--benchmark-grid",
+                *(["--grounding"] if grounding else []),
                 stdin=asyncio.subprocess.DEVNULL if key_lease else asyncio.subprocess.PIPE,
             )
             observer = asyncio.create_task(observe(mimi, usage))
@@ -1026,7 +1029,7 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
         await asyncio.gather(*(shutdown(proc) for proc in processes))
 
 
-async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds: list[int], overrides=None, *, key_lease=False, native_tools=False, on_demand=False):
+async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds: list[int], overrides=None, *, key_lease=False, native_tools=False, on_demand=False, grounding=None):
     validate_key(key, key_lease)
     if not seeds or any(not 0 <= seed < 2**64 for seed in seeds):
         raise ValueError("expected UInt64 seeds")
@@ -1050,7 +1053,7 @@ async def run_trials(key: str | None, app: Path, target: Path, out: Path, seeds:
         folder.mkdir(parents=True, exist_ok=False)
         try:
             summary = await trial(key, app, target, folder, seed, overrides, key_lease=key_lease,
-                                  native_tools=native_tools, on_demand=on_demand)
+                                  native_tools=native_tools, on_demand=on_demand, grounding=grounding)
             summary.setdefault("status", "PASS")
         except RoundFailure as exc:
             summary = {"status": "FAIL", "error": str(exc)}
@@ -1092,12 +1095,23 @@ def main():
     parser.add_argument("--key-lease", action="store_true")
     parser.add_argument("--native-tools", action="store_true", help="Request product tools on the same board")
     parser.add_argument("--compare-high", action="store_true", help="Paired AB/BA High on identical seeds")
+    parser.add_argument("--grounding", choices=["fixed","moving"], help="Use off-grid targets and native capture")
+    parser.add_argument("--vision-edge", type=int, default=0, help="Optional encoder long edge for grounding only")
     args = parser.parse_args()
+    if args.grounding and args.compare_high:
+        parser.error("Run grounding separately from the original High A/B")
+    if args.vision_edge < 0 or (args.vision_edge and not args.grounding):
+        parser.error("Use a nonnegative vision edge with --grounding")
     key = None if args.key_lease else (
         getpass.getpass() if sys.stdin.isatty() else sys.stdin.readline().rstrip("\r\n")
     )
     options = vars(args)
     paired = options.pop("compare_high")
+    edge = options.pop("vision_edge")
+    if args.grounding:
+        options.update(native_tools=True, overrides={"MIMI_RT_EDGE":str(edge)})
+    else:
+        options.pop("grounding")
     if paired:
         options.pop("native_tools")
     results = asyncio.run((compare if paired else run_trials)(key, **options))

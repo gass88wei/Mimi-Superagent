@@ -11,6 +11,28 @@ func emit(_ event: String, _ fields: [String: Any] = [:]) {
   let raw = try! JSONSerialization.data(withJSONObject: data, options: [.sortedKeys])
   FileHandle.standardOutput.write(raw + Data([10]))
 }
+// Keep geometry in the independent scorer. The agent receives only the window image.
+struct Layout {
+  var seed: UInt64
+  var sizes = [Int]()
+  var previous = CGRect.null
+  mutating func sample(_ count: Int) -> Int {
+    seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+    return Int((seed >> 32) % UInt64(count))
+  }
+  mutating func next(warmup: Bool) -> CGRect {
+    if !warmup && sizes.isEmpty { sizes = [4,8,16,32] }
+    let index = warmup ? 0 : sample(sizes.count)
+    let size = warmup ? 32 : sizes.remove(at:index)
+    var box: CGRect
+    repeat {
+      box = CGRect(x:8+sample(625-size), y:8+sample(625-size), width:size, height:size)
+    } while previous.insetBy(dx:-2,dy:-2).intersects(box)
+    previous = box
+    return box
+  }
+}
+
 class TargetWindow: NSWindow {
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { true }
@@ -37,8 +59,8 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     guard stamp >= requested - 0.005 && abs(CACurrentMediaTime() - stamp) < 1 else { return }
     CVPixelBufferLockBaseAddress(image, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
-    let x = (2 * (square % 16) + 1) * CVPixelBufferGetWidth(image) / 32
-    let y = (2 * (square / 16) + 1) * CVPixelBufferGetHeight(image) / 32
+    let x = Int(tile.midX * CGFloat(CVPixelBufferGetWidth(image)) / bounds.width)
+    let y = Int(tile.midY * CGFloat(CVPixelBufferGetHeight(image)) / bounds.height)
     let pix = CVPixelBufferGetBaseAddress(image)!.assumingMemoryBound(to: UInt8.self)
     let i = y * CVPixelBufferGetBytesPerRow(image) + x * 4
     guard pix[i] > 205 && pix[i + 1] > 110 && pix[i + 2] < 155 else { return }
@@ -48,9 +70,27 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
       DispatchQueue.main.asyncAfter(deadline: .now() + max(0, self.deadline - CACurrentMediaTime()))
       { self.finish("complete") }
     }
-    emit("visible", ["turn": turn, "shown": stamp, "requested": requested])
+    var visible: [String:Any] = ["turn":turn, "shown":stamp, "requested":requested]
+    if freeform, let window, let display = window.screen {
+      let f = display.frame
+      visible["center_x"] = tile.midX
+      visible["center_y"] = tile.midY
+      visible["size_pt"] = tile.width
+      visible["origin_x"] = window.frame.minX - f.minX
+      visible["origin_y"] = f.maxY - window.frame.maxY
+      visible["screen_w"] = f.width
+      visible["screen_h"] = f.height
+      visible["scale"] = display.backingScaleFactor
+      visible["moving"] = moving ? 1 : 0
+    }
+    emit("visible", visible)
   }
 
+  var freeform = false
+  var moving = false
+  var layout = Layout(seed:0)
+  var motion = Layout(seed:0)
+  var tile = CGRect.zero
   var seed: UInt64 = 1
   var side = 640
   var square = -1
@@ -115,11 +155,23 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     if finished { return }
     turn += 1
     shown = 0
+    if freeform {
+      tile = layout.next(warmup:turn == 0)
+      if moving, let window, let area = window.screen?.visibleFrame {
+        guard area.width >= bounds.width, area.height >= bounds.height else { finish("missing_window"); return }
+        let x = area.minX + CGFloat(motion.sample(Int(area.width - bounds.width)+1))
+        let y = area.minY + CGFloat(motion.sample(Int(area.height - bounds.height)+1))
+        window.setFrameOrigin(NSPoint(x:x,y:y))
+      }
+      drawTile(turn)
+      return
+    }
     let prev = square
     repeat {
       seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
       square = Int(seed >> 56)
     } while prev == square
+    tile = CGRect(x:(square % 16)*40, y:(square / 16)*40, width:40, height:40)
     drawTile(square)
   }
   func drawTile(_ cell: Int) {
@@ -135,13 +187,15 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     NSColor(srgbRed: 0.10, green: 0.12, blue: 0.17, alpha: 1).setFill()
     bounds.fill()
     NSColor(srgbRed: 0.43, green: 0.51, blue: 0.61, alpha: 1).setFill()
-    for i in 0..<16 {
-      NSRect(x: i * 40, y: 0, width: 1, height: 640).fill()
-      NSRect(x: 0, y: i * 40, width: 640, height: 1).fill()
+    if !freeform {
+      for i in 0..<16 {
+        NSRect(x: i * 40, y: 0, width: 1, height: 640).fill()
+        NSRect(x: 0, y: i * 40, width: 640, height: 1).fill()
+      }
     }
-    if !finished && square >= 0 {
+    if !finished && turn >= 0 {
       NSColor(srgbRed: 0.32, green: 0.62, blue: 0.98, alpha: 1).setFill()
-      NSRect(x: (square % 16) * 40, y: (square / 16) * 40, width: 40, height: 40).fill()
+      tile.fill()
     }
   }
   override func mouseDown(with event: NSEvent) {
@@ -155,7 +209,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     let unit = bounds.width / 16
     let col = Int(p.x / unit)
     let row = Int(p.y / unit)
-    let correct = shown > 0 && bounds.contains(p) && row * 16 + col == square
+    let correct = shown > 0 && bounds.contains(p) && (freeform ? tile.contains(p) : row * 16 + col == square)
     emit(
       "down",
       [
@@ -178,6 +232,22 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     next()
   }
 }
+if CommandLine.arguments.contains("--check-layout") {
+  var layout = Layout(seed:123)
+  _ = layout.next(warmup:true)
+  for _ in 0..<100 {
+    var sizes = Set<Int>()
+    for _ in 0..<4 {
+      let last = layout.previous
+      let box = layout.next(warmup:false)
+      precondition(!box.intersects(last) && CGRect(x:0,y:0,width:640,height:640).contains(box))
+      sizes.insert(Int(box.width))
+    }
+    precondition(sizes == [4,8,16,32])
+  }
+  print("400 targets OK")
+  exit(0)
+}
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 let screen = NSScreen.main!
@@ -197,6 +267,11 @@ window.hasShadow = false
 window.title = "Mimi Visual Reaction"
 let board = Board(frame: NSRect(origin: .zero, size: rect.size))
 board.seed = UInt64(CommandLine.arguments[1])!
+let mode = CommandLine.arguments.dropFirst(2).first
+board.moving = mode == "--moving"
+board.freeform = board.moving || mode == "--fixed"
+board.layout = Layout(seed:board.seed)
+board.motion = Layout(seed:board.seed ^ 0xBD91F723)
 window.contentView = board
 window.makeKeyAndOrderFront(nil)
 window.makeFirstResponder(board)
@@ -204,7 +279,7 @@ let glass = NSPanel(
   contentRect: NSRect(x: rect.maxX + 48, y: rect.minY, width: 640, height: 640),
   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
 )
-if CommandLine.arguments.count > 2 && screen.frame.maxX >= rect.maxX + 688 {
+if !board.freeform && CommandLine.arguments.count > 2 && screen.frame.maxX >= rect.maxX + 688 {
   let repo = URL(fileURLWithPath: CommandLine.arguments[2])
   let source = try String(
     contentsOf: repo.appendingPathComponent("frontend/web/shared/optical/sweep05-v45.js"),
