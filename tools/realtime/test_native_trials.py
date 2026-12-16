@@ -53,6 +53,20 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["scored_requests"], 2)
         self.assertEqual(result["cache_hit_rate"], 0.75)
 
+    def test_precompletion_and_warmup_feedback(self):
+        rows = [
+            dict(kind="post", request_id=1, action_id=1, seq=1, at=2.9),
+            dict(kind="feedback", request_id=1, action_id=1, seq=1, at=3.01, visual_feedback_observed=True),
+            dict(ROWS[1], request_id=2, parsed=3.9, first_action_ready=3.5),
+            dict(ROWS[2], request_id=2, action_id=2),
+            dict(ROWS[-1], request_id=2, action_id=2),
+        ]
+        stats = metrics(BOARD, list(map(clean, rows)))
+        self.assertEqual(stats["l3_observed"], 0)
+        self.assertEqual(stats["posts_before_parsed"], 1)
+        self.assertEqual(stats["downs_before_parsed"], 1)
+        self.assertAlmostEqual(stats["segments_ms"]["first_action_ready_to_post"]["median"], 200)
+
     def test_repeat_cost(self):
         rows = [{"kind":"request_started", "request_id":i, "seq":7, "intent_version":1, "at":3+i}
                 for i in [1, 2]]

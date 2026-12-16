@@ -31,7 +31,7 @@ FIELDS = set(
     MARKS
     + ["seq", "at", "shown", "received", "x", "y", "down", "connection_reused", "proxy"]
 )
-EXTRA_MARKS = {"base64_end", "policy_at", "build_end", "stream_end", "usage_at"}
+EXTRA_MARKS = {"first_action_ready", "base64_end", "policy_at", "build_end", "stream_end", "usage_at"}
 FLAGS = ("connection_reused", "proxy", "protocol_h2", "protocol_h3", "preencode_hit")
 COUNTERS = [
     "prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens",
@@ -222,6 +222,7 @@ def metrics(board, runtime):
     action_ids = defaultdict(set)
     actions = defaultdict(dict)
     observed = set()
+    observed_ids = set()
     for row in runtime:
         if "action_id" in row and "request_id" in row:
             action_ids[row["request_id"]].add(row["action_id"])
@@ -243,6 +244,8 @@ def metrics(board, runtime):
                     and (kind == "visual_feedback_observed"
                          or (kind == "feedback" and row.get("visual_feedback_observed")))):
                 observed.add(action)
+                if aid is not None:
+                    observed_ids.add(action)
         if kind not in GROUPED:
             if kind == "request_started":
                 starts.setdefault(identity, row["at"])
@@ -285,6 +288,9 @@ def metrics(board, runtime):
         requests.pop(key, None)
     scored = {seq for seq, at in requests.items() if start <= at < end}
     posts = {seq for seq, row in groups["post"].items() if start <= row["at"] < end}
+    # Feedback may cross the warm-up boundary. Count an identified event
+    # only when its corresponding action belongs to this scoring window.
+    observed -= observed_ids - posts
     missing = len(posts - groups["receipt"].keys())
     failed = sum(
         not groups["receipt"][seq]["ok"] for seq in posts & groups["receipt"].keys()
@@ -303,6 +309,7 @@ def metrics(board, runtime):
     timed = ((k, v) for k, v in groups["decision"].items() if "request" in v)
     ordered = sorted(timed, key=lambda pair: pair[1]["request"])
     overlap = eligible = 0
+    parsed_pairs = early_posts = early_downs = 0
     for i, (seq, decision) in enumerate(ordered):
         if seq not in scored:
             continue
@@ -367,6 +374,13 @@ def metrics(board, runtime):
                     data["receipt"] = receipt["at"]
                     if "down" in receipt:
                         data["down"] = receipt["down"]
+                        if action in posts and "parsed" in data:
+                            parsed_pairs += 1
+                            early_posts += int(data["post"] < data["parsed"])
+                            early_downs += int(data["down"] < data["parsed"])
+                            samples["post_minus_parsed"].append((data["post"] - data["parsed"]) * 1000)
+                            span("first_action_ready", "parsed", data)
+                            span("first_action_ready", "post", data)
                         clicks[action] = (data, groups["post"][action], network)
                     if i + 1 < len(ordered):
                         nxt = ordered[i + 1][1]["request"]
@@ -536,6 +550,9 @@ def metrics(board, runtime):
         hits_per_second=score["hits"] / 60,
         l1_ok=len(posts) - missing - failed,
         l3_observed=len(observed),
+        parsed_action_pairs=parsed_pairs,
+        posts_before_parsed=early_posts,
+        downs_before_parsed=early_downs,
         posted_actions=len(posts),
         orphan_receipts=sum(
             start <= r["at"] < end and k not in groups["post"]

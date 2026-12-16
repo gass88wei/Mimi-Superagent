@@ -40,7 +40,11 @@ struct RTDecision: Sendable {
         items?.yield(batch)
     }
     func resetContext() {}
-    func commit(_ result: RTDecision, completed: Int) throws {
+    var receipts = [Int]()
+    func noteReceipt(request: Int, action: Int, command: RTCommand, ok: Bool, down: Double) {
+        if ok || down > 0 { receipts.append(action) }
+    }
+    func commit(_ result: RTDecision, completed: Int, request: Int) throws {
         precondition(completed <= result.commands.count)
         prefixes.append(completed)
     }
@@ -108,7 +112,8 @@ struct RTDecision: Sendable {
     func sameKeyboardTarget() -> Bool { true }
     func snapshot() async throws {}
     var native = [String]()
-    func post(command: RTCommand, source: RTFrame, completion: @escaping (Bool, Double) -> Void) throws {
+    func post(command: RTCommand, source: RTFrame, motion: @escaping @MainActor (Double, Double, String, Double) -> Void,
+              completion: @escaping (Bool, Double) -> Void) throws {
         native.append(command.op)
         try post(x: command.x, y: command.y, source: source, completion: completion)
     }
@@ -186,6 +191,7 @@ struct RTDecision: Sendable {
         s.callbacks[1](false, 0)
         await until { m.calls.count == 2 }
         precondition(s.posts.count == 2 && !s.cancelled && s.invalidations >= 2)
+        precondition(m.receipts == [1] && m.prefixes.isEmpty)
         m.yieldCommands([RTCommand(op:"move",x:70,y:70)])
         await until { s.posts.count == 3 }
         s.callbacks[2](true, CACurrentMediaTime())
@@ -223,7 +229,30 @@ struct RTDecision: Sendable {
         runtime.stop("manual")
     }
 
+    static func interruptedResponse() async throws {
+        let s = RTSurface(), m = RTModel()
+        m.high = true
+        var reason: String?
+        let runtime = RTRuntime(surface:s, model:m, goal:"", emit:{ event in
+            if let value = event["reason"] as? String { reason = value }
+        }, confirm:{ _,_ in true })
+        try await runtime.start()
+        s.frame(RTFrame(seq:1,scene:1))
+        runtime.updateIntent("输入Ab C", final:false)
+        await until { m.items != nil }
+        m.yieldCommands([RTCommand(op:"typeText", text:"Ab C")])
+        runtime.updateIntent("輸入Ab C", final:true)
+        await until { s.posts.count == 1 }
+        s.callbacks[0](true, CACurrentMediaTime())
+        await until { m.receipts == [1] }
+        m.items?.finish(throwing: URLError(.badServerResponse))
+        await until { s.cancelled }
+        precondition(m.calls == [1] && m.prefixes.isEmpty && m.receipts == [1])
+        precondition(reason == "model_failed" && s.posts.count == 1)
+    }
+
     static func main() async throws {
+        try await interruptedResponse()
         try await continuousGrid()
         try await streamedScheduling()
         try await supersededEncoding()

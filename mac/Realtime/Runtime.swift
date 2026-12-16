@@ -152,14 +152,27 @@ private final class RTFrameSlot: @unchecked Sendable {
     // Normalize only the verb. Preserve target case, punctuation and internal spaces.
     private static func intentKey(_ text: String) -> [UInt8]? {
         guard !text.isEmpty else { return nil }
-        for verb in ["点击", "點擊", "单击", "單擊", "点按", "點按", "click ", "tap "] {
-            if text.prefix(verb.count).lowercased() == verb {
-                let target = text.dropFirst(verb.count).drop(while: { $0.isWhitespace })
-                guard !target.isEmpty else { return nil }
-                return [1] + Array(target.utf8)
+        let verbs = [
+            ["点击", "點擊", "单击", "單擊", "点按", "點按", "click ", "tap "],
+            ["双击", "雙擊", "double click ", "double-click "],
+            ["右击", "右擊", "right click ", "right-click "],
+            ["滚动", "滾動"], ["拖动", "拖動", "拖拽"],
+            ["移动鼠标到", "移動鼠標到"], ["输入", "輸入"], ["按下", "press "]
+        ]
+        for (index, aliases) in verbs.enumerated() {
+            for verb in aliases where text.prefix(verb.count).lowercased() == verb {
+                let target = text.dropFirst(verb.count)
+                guard target.contains(where: { !$0.isWhitespace }) else { return nil }
+                return [UInt8(index + 1)] + Array(target.utf8)
             }
         }
         return [0] + Array(text.utf8)
+    }
+
+    private static func matchesVerb(_ prompt: String, command: RTCommand?) -> Bool {
+        let ops = ["", "click", "doubleClick", "rightClick", "scroll", "drag", "move", "typeText", "pressKey"]
+        guard let key = intentKey(prompt)?.first, key > 0 else { return false }
+        return command?.op == ops[Int(key)]
     }
 
     private func wake() {
@@ -411,8 +424,13 @@ private final class RTFrameSlot: @unchecked Sendable {
         let (stream, sink) = AsyncThrowingStream<[RTCommand], Error>.makeStream()
         let request = requestID
         if !model.gridOnly { surface.bindKeyboardTarget() }
+        let turn = Turn()
         let producer = Task {
-            try await model.flow(goal: prompt, frame: source, requestID: request, sink: sink)
+            do { return try await model.flow(goal: prompt, frame: source, requestID: request, sink: sink) }
+            catch {
+                turn.failed = true
+                throw error
+            }
         }
         defer { producer.cancel() }
         var completed = 0
@@ -424,14 +442,14 @@ private final class RTFrameSlot: @unchecked Sendable {
             try Task.checkCancellation()
             guard active(), final else { return }
             if completed == 0 && !prompt.utf8.elementsEqual(goal.utf8) &&
-                (commands.count != 1 || commands.first?.op != "click") {
+                !Self.matchesVerb(prompt, command: commands.first) {
                 baseline = nil
                 return
             }
             record(["kind":"item_ready", "seq":source.seq, "count":commands.count], revision)
             for command in commands {
                 try Task.checkCancellation()
-                guard active(), !stale else { break }
+                guard active(), !stale, !turn.failed else { break }
                 if ["done","stop"].contains(command.op) {
                     terminal = command.op
                     break
@@ -475,7 +493,7 @@ private final class RTFrameSlot: @unchecked Sendable {
         }
         if terminal == "done" && !model.gridOnly { stop("done"); return }
         if completed > 0 || (!result.commands.isEmpty && terminal == nil) {
-            try model.commit(result, completed: completed)
+            try model.commit(result, completed: completed, request: request)
         }
         if let queued = slot.take() { observe(queued) }
 
@@ -504,6 +522,8 @@ private final class RTFrameSlot: @unchecked Sendable {
             baseline = nil
         }
     }
+
+    private final class Turn { var failed = false }
 
     private final class Batch {
         var sent = 0
@@ -594,6 +614,9 @@ private final class RTFrameSlot: @unchecked Sendable {
                     guard let self, !self.stopped, let action = self.actions[point],
                           action.id == id, action.down == nil else { return }
                     self.pending -= 1
+                    if self.model.high {
+                        self.model.noteReceipt(request: request, action: id, command: result, ok: ok, down: down)
+                    }
                     self.record(["kind": "receipt", "seq": seq, "ok": ok,
                                  "down": down, "level": "L1", "at": received], revision, id: request, action: id)
                     if self.model.high && revision != self.version {
@@ -611,7 +634,11 @@ private final class RTFrameSlot: @unchecked Sendable {
                 }
             }
             if let batch {
-                try surface.post(command: result, source: source, completion: completion)
+                try surface.post(command: result, source: source, motion: { [weak self] x, y, phase, at in
+                    guard let self, !self.stopped, self.version == revision else { return }
+                    self.record(["kind":"motion","action_id":id,"seq":seq,"x":x,"y":y,"phase":phase,"at":at],
+                                revision, id:request, action:id)
+                }, completion: completion)
                 batch.sent += 1
             } else {
                 try surface.post(x: x, y: y, source: source, completion: completion)

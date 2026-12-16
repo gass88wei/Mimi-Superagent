@@ -325,7 +325,9 @@ extension ModelTests {
             precondition(groups.map(\.count) == (demand ? [2] : [1,1]))
             precondition(groups.flatMap { $0 } == result.commands && result.commands[0].x == 639)
             precondition(result.timings["reasoning_tokens"] == 3)
-            try model.commit(result, completed:1)
+            model.noteReceipt(request:1, action:1, command:result.commands[0], ok:true, down:1)
+            model.noteReceipt(request:1, action:1, command:result.commands[0], ok:true, down:1)
+            try model.commit(result, completed:1, request:1)
             func body() throws -> [String:Any] {
                 let request = try model.makeRequest(goal:"fixture", width:8, height:4, base64:"AQ==")
                 return try JSONSerialization.jsonObject(with: request.httpBody!) as! [String:Any]
@@ -343,12 +345,21 @@ extension ModelTests {
             let parts = input[5]["output"] as! [[String:Any]]
             precondition(input[5]["call_id"] as? String == "k" && (parts[0]["text"] as! String).contains("0/1"))
             precondition(parts.last?["image_url"] as? String == "data:image/png;base64,AQ==")
-            for _ in 0..<12 { try model.commit(result, completed: 2) }
+            for i in 2...13 {
+                for j in 0...1 {
+                    model.noteReceipt(request:i, action:2*i+j, command:result.commands[j], ok:true, down:1)
+                }
+                try model.commit(result, completed:2, request:i)
+            }
             let retained = try body()["input"] as! [[String:Any]]
             precondition(retained.count == 1 + 13 * 5)
+            model.noteReceipt(request:14, action:28, command:result.commands[0], ok:true, down:1)
+            do { try model.commit(result, completed:2, request:14); fatalError("missing receipt") } catch {}
             model.resetContext()
             let fresh = try body()["input"] as! [[String:Any]]
             precondition(fresh.count == 1)
+            let text = (fresh[0]["content"] as! [[String:Any]])[0]["text"] as! String
+            precondition(text.contains("click x14") && text.contains("pressKey x12"))
         }
         let grid = RTModel(key:"dummy", toolsEnabled:true, gridOnly:true)
         defer { grid.cancel() }

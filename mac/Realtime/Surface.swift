@@ -582,7 +582,9 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     return CFEqual(observedFocus, current)
   }
 
-  func post(command c: RTCommand, source: RTFrame, completion: @escaping (Bool, Double) -> Void) throws {
+  func post(command c: RTCommand, source: RTFrame,
+            motion: @escaping @MainActor (Double, Double, String, Double) -> Void = { _,_,_,_ in },
+            completion: @escaping (Bool, Double) -> Void) throws {
     if displayID == nil && c.op == "click" && c.modifiers.isEmpty {
       try post(x: c.x, y: c.y, source: source, completion: completion)
       return
@@ -655,9 +657,59 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
             return event
           }
           if c.op == "move" { batches = [[try mouse(.mouseMoved, start, 0)]] }
-          else {
+          else if c.op == "drag" {
+            // The path belongs to input. No animation callback can delay or
+            // authorize a sample. Emit an up at the last sent point on abort.
+            let distance = hypot(end.x - start.x, end.y - start.y)
+            let steps = max(2, Int(ceil(distance / 12)))
+            let release = try mouse(.leftMouseUp, start, 1)
+            let down = try mouse(.leftMouseDown, start, 1)
+            var last = start
+            var began = 0.0
+            func send(_ event: CGEvent) {
+              event.setIntegerValueField(.eventSourceUserData, value: self.marker)
+              if self.displayID == nil { event.postToPid(self.pid) }
+              else { event.post(tap: .cghidEventTap) }
+            }
+            @MainActor func advance(_ index: Int) {
+              let t = CGFloat(index) / CGFloat(steps)
+              let p = CGPoint(x:start.x + (end.x-start.x)*t, y:start.y + (end.y-start.y)*t)
+              let screen = CGPoint(x:p.x, y:CGDisplayBounds(CGMainDisplayID()).height-p.y)
+              let validTarget = self.valid(rect, at:p, unobstructed:true) &&
+                (self.displayID != nil || (NSWorkspace.shared.frontmostApplication?.processIdentifier == self.pid &&
+                NSWindow.windowNumber(at:screen, belowWindowWithWindowNumber:0) == Int(self.windowID)))
+              let event: CGEvent? = index == 0 ? down : (try? mouse(.leftMouseDragged,p,1))
+              let at: Double? = self.lock.withLock {
+                guard validTarget, !self.closed, self.generation == ticket, let event, let current = self.latest,
+                      current.binding == source.binding, current.width == source.width, current.height == source.height,
+                      index > 0 || Self.accepts(c, source:source, latest:current)
+                else { return nil }
+                let stamp = CACurrentMediaTime()
+                send(event)
+                last = p
+                return stamp
+              }
+              if let at {
+                if index == 0 { began = at }
+                motion(Double(c.x)+Double(c.x2-c.x)*Double(t), Double(c.y)+Double(c.y2-c.y)*Double(t),
+                       index == 0 ? "drag_start" : "drag_move", at)
+                if index < steps {
+                  DispatchQueue.main.asyncAfter(deadline:.now() + 1.0/120) { advance(index+1) }
+                  return
+                }
+              }
+              if began > 0 {
+                release.location = last
+                let ended = CACurrentMediaTime()
+                send(release)
+                if at != nil { motion(Double(c.x2), Double(c.y2), "drag_end", ended) }
+              }
+              completion(at != nil, began)
+            }
+            advance(0)
+            return
+          } else {
             var events = [try mouse(right ? .rightMouseDown : .leftMouseDown, start, 1)]
-            if c.op == "drag" { events.append(try mouse(.leftMouseDragged, end, 1)) }
             events.append(try mouse(right ? .rightMouseUp : .leftMouseUp, end, 1))
             if c.op == "doubleClick" {
               events += [try mouse(.leftMouseDown, start, 2), try mouse(.leftMouseUp, start, 2)]

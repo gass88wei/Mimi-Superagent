@@ -222,6 +222,9 @@ struct RTActionStream {
                     switch kind {
                     case "response.output_item.done":
                         try items.receive(event)
+                        if !items.commands.isEmpty && diagnostics["first_action_ready"] == nil {
+                            diagnostics["first_action_ready"] = CACurrentMediaTime()
+                        }
                         if firstToken == nil { firstToken = CACurrentMediaTime() }
                     case "response.completed":
                         guard let response = event["response"] as? [String:Any] else { throw RTModelError.invalidStream }
@@ -547,6 +550,29 @@ final class RTModel: @unchecked Sendable {
     private let desktop: Bool
     let gridOnly: Bool
     private var turns = [[[String:Any]]]()
+    // L1 survives cancellation and malformed SSE trailers. Keep the order and
+    // correlation until reconciliation, never the text typed or the raw screen.
+    private struct Effect {
+        let id: Int
+        let callID, operation: String
+        let partial: Bool
+    }
+    private var pendingEffects = [Int: [Effect]]()
+    private var lastEffectID = 0
+    private var sessionEffects = [String:Int]()
+    private var carriedEffects = [String:Int]()
+
+    func noteReceipt(request: Int, action: Int, command: RTCommand, ok: Bool, down: Double) {
+        lock.withLock {
+            guard !cancelled, action > lastEffectID, ok || down > 0 else { return }
+            lastEffectID = action
+            let effect = Effect(id: action, callID: command.callID, operation: command.op, partial: !ok)
+            pendingEffects[request, default: []].append(effect)
+            let label = ok ? command.op : "partial " + command.op
+            sessionEffects[label, default: 0] += 1
+        }
+    }
+
     private let toolsEnabled: Bool
     private var awaiting: (commands: [RTCommand], calls: [RTCall])?
     private var history: [[String:Any]] = []
@@ -610,6 +636,9 @@ final class RTModel: @unchecked Sendable {
             awaiting = nil
             history = []
             turns.removeAll()
+            pendingEffects.removeAll()
+            sessionEffects.removeAll()
+            carriedEffects.removeAll()
             ingress.cancel()
             session.invalidateAndCancel()
         }
@@ -766,10 +795,16 @@ final class RTModel: @unchecked Sendable {
     }
 
     func resetContext() {
-        lock.withLock { turns.removeAll() }
+        lock.withLock {
+            // Do not carry obsolete instructions, raw arguments or reasoning
+            // into a corrected goal. Preserve irreversible effects as facts.
+            turns.removeAll()
+            carriedEffects = sessionEffects
+            pendingEffects.removeAll()
+        }
     }
 
-    func commit(_ result: RTDecision, completed: Int) throws {
+    func commit(_ result: RTDecision, completed: Int, request: Int) throws {
         guard let data = result.output, let items = try JSONSerialization.jsonObject(with: data) as? [[String:Any]],
               (0...result.commands.count).contains(completed) else { throw RTModelError.invalidStream }
         var turn = items
@@ -784,8 +819,15 @@ final class RTModel: @unchecked Sendable {
             turn.append(["type":"function_call_output", "call_id":id,
                          "output":"Posted \(count)/\(total) in order. Effect unverified. Remaining actions skipped."])
         }
-        lock.withLock {
-            guard !cancelled else { return }
+        try lock.withLock {
+            guard !cancelled else { throw CancellationError() }
+            let receipts = pendingEffects[request] ?? []
+            guard receipts.count == completed else { throw RTModelError.invalidStream }
+            for (receipt, command) in zip(receipts, result.commands.prefix(completed)) {
+                guard !receipt.partial, receipt.callID == command.callID, receipt.operation == command.op
+                else { throw RTModelError.invalidStream }
+            }
+            pendingEffects.removeValue(forKey: request)
             turns.append(turn)
         }
     }
@@ -821,8 +863,18 @@ final class RTModel: @unchecked Sendable {
                 .replacingOccurrences(of: "bound window", with: scope)
             return tool
         }
-        var input: [[String:Any]] = [["role":"user", "content":goal]]
-        input += lock.withLock { turns.flatMap { $0 } }
+        let (history, prior, outstanding) = lock.withLock {
+            (turns, carriedEffects, pendingEffects.values.flatMap { $0 }.sorted { $0.id < $1.id })
+        }
+        var task = goal
+        if !prior.isEmpty || !outstanding.isEmpty {
+            var summary = prior.keys.sorted().map { "\($0) x\(prior[$0]!)" }
+            summary += outstanding.map { "\($0.operation) #\($0.id)" + ($0.partial ? " (partial)" : "") }
+            task += "\nAlready posted before correction, effects unverified: " + summary.joined(separator: ", ")
+                + ". Check the current screen. Do not replay these automatically."
+        }
+        var input: [[String:Any]] = [["role":"user", "content":task]]
+        input += history.flatMap { $0 }
         let parts: [[String:Any]] = [
             ["type":"input_text", "text":"Latest image \(image.width)x\(image.height) px."],
             ["type":"input_image","image_url":"data:" + image.mime + ";base64," + image.base64,"detail":detail]
@@ -831,7 +883,7 @@ final class RTModel: @unchecked Sendable {
            let status = last["output"] as? String {
             input[input.count-1]["output"] = [["type":"input_text","text":status]] + parts
         } else if input.count == 1 {
-            input[0]["content"] = [["type":"input_text","text":goal]] + parts
+            input[0]["content"] = [["type":"input_text","text":task]] + parts
         } else {
             input.append(["role":"user","content":parts])
         }

@@ -22,6 +22,25 @@ import QuartzCore
      let start = CACurrentMediaTime()
      renderer.ingest(["kind":"post","seq":1,"action_id":id,"op":id == 1 ? "click" : "drag",
                       "x":200,"y":150,"x2":500,"y2":250,"at":start])
+     if id == 2 {
+       for step in 0...10 {
+         renderer.ingest(["kind":"motion","seq":1,"action_id":id,"x":200.0 + Double(step)*30,
+                          "y":150.0 + Double(step)*10,"phase":step == 0 ? "drag_start" : "drag_move",
+                          "at":CACurrentMediaTime()])
+         try await Task.sleep(for:.milliseconds(10))
+         if step == 5 {
+           guard let web = app.windows.compactMap({ $0 as? NSPanel }).first(where: { $0.isVisible })?
+             .contentView?.subviews.compactMap({$0 as? WKWebView}).first else { exit(5) }
+           let observed = try await web.evaluateJavaScript("""
+           (() => { const s=window.beamStatus(); return s.dragging &&
+             s.guestPos.x===350.5 && s.guestPos.y===200.5; })()
+           """)
+           guard observed as? Bool == true else { print("missing mid-drag state"); exit(6) }
+         }
+       }
+       renderer.ingest(["kind":"motion","seq":1,"action_id":id,"x":500.0,"y":250.0,
+                        "phase":"drag_end","at":CACurrentMediaTime()])
+     }
      renderer.ingest(["kind":"receipt","seq":1,"action_id":id,"ok":true,"at":CACurrentMediaTime()])
      try await Task.sleep(for:.milliseconds(180))
      guard let panel = app.windows.compactMap({ $0 as? NSPanel }).first(where: { $0.isVisible }),

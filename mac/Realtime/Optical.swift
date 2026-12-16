@@ -11,7 +11,8 @@ import WebKit
     private var dimensions: CGSize?
     private var frameSeq = -1
     private var newest = -1
-    private var pending: (x: Int, y: Int, size: CGSize, at: Double, op: String, end: CGPoint)?
+    private var sampleSequence = 0
+    private var pending: (x: Int, y: Int, size: CGSize, at: Double, op: String)?
     private var payload: String?
     private var confirmed: (point: CGPoint, extent: CGSize, at: Double)?
     private var ended = false
@@ -77,6 +78,7 @@ import WebKit
             <script type="module">
             \(scripts)
             const beam = mountPointerOverlay({root:document.body,img:document.getElementById("target")});
+            window.beamStatus = () => beam.getDiagnostics();
             const queued = [];
             function flush() {
               if (document.hidden) return;
@@ -145,27 +147,34 @@ import WebKit
                   x >= 0, y >= 0, CGFloat(x) < size.width, CGFloat(y) < size.height else { return }
             let op = event["op"] as? String ?? "click"
             guard !["pressKey","typeText"].contains(op) else { return }
-            let end = CGPoint(x: event["x2"] as? Int ?? x, y: event["y2"] as? Int ?? y)
-            pending = (x, y, size, event["at"] as? Double ?? CACurrentMediaTime(), op, end)
-        case "receipt":
+            pending = (x, y, size, event["at"] as? Double ?? CACurrentMediaTime(), op)
+        case "motion", "receipt":
             guard action == newest, let post = pending else { return }
-            pending = nil
             let now = CACurrentMediaTime()
             let at = event["at"] as? Double ?? now
-            guard event["ok"] as? Bool == true, at >= post.at, now >= at,
-                  now - post.at < 1 else { return }
+            let drag = post.op == "drag"
+            let state: String
+            let p: CGPoint
+            if kind == "motion" {
+                guard drag, let x = event["x"] as? Double, let y = event["y"] as? Double,
+                      let phase = event["phase"] as? String, ["drag_start","drag_move","drag_end"].contains(phase)
+                else { return }
+                state = phase
+                p = CGPoint(x:x, y:y)
+            } else {
+                pending = nil
+                guard !drag, event["ok"] as? Bool == true else { return }
+                state = ["click","doubleClick","rightClick"].contains(post.op) ? "click" : "move"
+                p = CGPoint(x:post.x, y:post.y)
+            }
+            guard at >= post.at, now >= at else { return }
             if displayID != nil {
-                let start = CGPoint(x: post.x, y: post.y)
-                let drag = post.op == "drag"
-                func sample(_ p: CGPoint, _ state: String, _ index: Int) -> [String: Any] {
-                    ["x":p.x + 0.5,"y":p.y + 0.5,"state":state,"confirmed":true,
-                     "seq":action * 2 + index,"action_id":action,"monotonic_ms":at * 1000,
+                sampleSequence += 1
+                var sample: [String:Any] = ["x":p.x + 0.5,"y":p.y + 0.5,"state":state,"confirmed":true,
+                     "seq":sampleSequence,"action_id":action,"monotonic_ms":at * 1000,
                      "source_kind":"observed_execution","scene_generation":1,"window_generation":1]
-                }
-                let click = ["click","doubleClick","rightClick"].contains(post.op)
-                let events = drag ? [sample(start,"drag_start",0),sample(post.end,"drag_end",1)]
-                                  : [sample(start,click ? "click" : "move",0)]
-                let packet: [String:Any] = ["version":"browser-pointer-batch/1","events":events,
+                if drag { sample["drag_origin"] = ["x":Double(post.x)+0.5,"y":Double(post.y)+0.5] }
+                let packet: [String:Any] = ["version":"browser-pointer-batch/1","events":[sample],
                     "handle":"mac","generation":1,"scene_generation":1,"window_generation":1,
                     "owner":"agent","connected":true,"viewport":["width":post.size.width,"height":post.size.height]]
                 guard let data = try? JSONSerialization.data(withJSONObject: packet) else { return }
@@ -173,8 +182,8 @@ import WebKit
             }
             // Letterbox the original top-left pixel space into the fixed V4.5 canvas.
             let s = 640 / max(post.size.width, post.size.height)
-            let point = CGPoint(x: 320 + (CGFloat(post.x) + 0.5 - post.size.width / 2) * s,
-                                y: 320 + (CGFloat(post.y) + 0.5 - post.size.height / 2) * s)
+            let point = CGPoint(x: 320 + (p.x + 0.5 - post.size.width / 2) * s,
+                                y: 320 + (p.y + 0.5 - post.size.height / 2) * s)
             confirmed = (point, CGSize(width: post.size.width * s, height: post.size.height * s), at)
             watchdog?.cancel()
             watchdog = Task { [weak self] in
@@ -183,7 +192,7 @@ import WebKit
                     try? await Task.sleep(nanoseconds: 33_000_000)
                 }
             }
-            Task { [weak self] in self?.render() }
+            render()
         default: break
         }
     }
