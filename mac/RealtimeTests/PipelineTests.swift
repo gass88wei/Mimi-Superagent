@@ -97,11 +97,14 @@ private final class HeldResponse: URLProtocol {
         precondition(slot.offer(frame(2, 104)))
         precondition(!slot.offer(frame(3, 102)))
         precondition(!slot.offer(frame(4, 100)))
+        precondition(!slot.claim(frame(1,100)))
         let result = slot.takeBurst()
         precondition(result?.frame.seq == 4 && result?.conflict == true)
         precondition(slot.offer(frame(5, 102)))
         precondition(!slot.offer(frame(6, 100)))
         precondition(slot.takeBurst()?.conflict == false)
+        precondition(slot.claim(frame(1,100)))
+        precondition(!slot.claim(frame(1,100)))
     }
 
     static func main() async throws {

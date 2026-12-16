@@ -78,6 +78,7 @@ import QuartzCore
     private let emit: ([String: Any]) -> Void
     private let drain: () -> Void
     private let watch: (RTFrame?) -> Void
+    private let claim: (RTFrame) -> Bool
     private let register: (Int, Int, Int) -> Void
     private let end: (String) -> Void
     private let settled: () -> Void
@@ -105,6 +106,7 @@ import QuartzCore
     init(
         model: RTModel, surface: any RTInputSurface, confirm: @escaping (Int, Int) async -> Bool,
         emit: @escaping ([String: Any]) -> Void, drain: @escaping () -> Void, watch: @escaping (RTFrame?) -> Void,
+        claim: @escaping (RTFrame) -> Bool,
         register: @escaping (Int, Int, Int) -> Void, settled: @escaping () -> Void,
         end: @escaping (String) -> Void
     ) {
@@ -114,6 +116,7 @@ import QuartzCore
         self.emit = emit
         self.drain = drain
         self.watch = watch
+        self.claim = claim
         self.register = register
         self.end = end
         self.settled = settled
@@ -577,6 +580,12 @@ import QuartzCore
         report("authorized", input, coords)
         report("validated", input, coords)
         guard !stopped, owner === turn, !Task.isCancelled else { return }
+        if turn.promoted && turn.cursor == 0 && !claim(turn.source) {
+            log("stale", turn)
+            invalidatePrediction()
+            kick()
+            return
+        }
         do {
             input.posted = CACurrentMediaTime()
             try surface.post(

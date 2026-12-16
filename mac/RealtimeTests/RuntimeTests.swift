@@ -265,6 +265,34 @@ struct RTDecision: Sendable {
         precondition(reason == "model_failed" && s.posts.count == 1)
     }
 
+    static func conflictAtAuthorization() async throws {
+        let s = RTSurface(), m = RTModel()
+        m.high = true
+        var injected = false
+        let runtime = RTRuntime(surface: s, model: m, goal: "test", emit: { row in
+            guard row["kind"] as? String == "authorized", row["request_id"] as? Int == 2 else { return }
+            injected = true
+            s.frame(RTFrame(seq: 3, scene: 3))
+            s.frame(RTFrame(seq: 4, scene: 2))
+        }, confirm: { _, _ in true })
+        try await runtime.start()
+        s.frame(RTFrame(seq: 1, scene: 1))
+        await until { m.calls == [1] }
+        m.emit([RTCommand(op: "click", x: 16, y: 16)], request: 1)
+        await until { s.posts == [1] }
+        let down = CACurrentMediaTime()
+        await until { CACurrentMediaTime() > down }
+        s.frame(RTFrame(seq: 2, scene: 2))
+        await until { m.calls == [1, 2] }
+        m.emit([RTCommand(op: "click", x: 64, y: 64)], request: 2)
+        m.finish(request: 2)
+        s.callbacks[0](true, down)
+        m.finish(request: 1)
+        await until { m.calls.count >= 3 || s.posts.count > 1 }
+        precondition(injected && s.posts == [1] && m.calls == [1, 2, 4])
+        runtime.stop("manual")
+    }
+
     static func races() async throws {
         let click = RTCommand(op:"click", x:5, y:5, callID:"first")
         for mode in ["abandon", "partial", "ondemand", "no_change", "revert", "burst", "revision", "focus", "late", "error"] {
@@ -382,6 +410,7 @@ struct RTDecision: Sendable {
     }
 
     static func main() async throws {
+        try await conflictAtAuthorization()
         try await races()
         try await concurrencyCases()
         print("Independent scheduler cases PASS")

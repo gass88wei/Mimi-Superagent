@@ -14,6 +14,18 @@ final class RTFrameSlot: @unchecked Sendable {
         lock.withLock { if !closed { prediction = source } }
     }
 
+    // Linearization point for the first command from a promoted turn. A
+    // sample admitted before this claim must be checked even if MainActor
+    // has not drained it yet. Never hold this lock across native input.
+    func claim(_ source: RTFrame) -> Bool {
+        lock.withLock {
+            guard !closed, prediction?.seq == source.seq, !overwrittenChange,
+                  frame.map({ !$0.changed(from:source) }) ?? true else { return false }
+            prediction = nil
+            return true
+        }
+    }
+
     // Only the empty-to-full transition queues a main-thread drain.
     func offer(_ next: RTFrame) -> Bool {
         lock.withLock {
@@ -114,6 +126,7 @@ extension RTSurface: RTInputSurface {}
         model: model, surface: surface, confirm: confirm, emit: emit,
         drain: { [weak self] in self?.drainFrame() },
         watch: { [weak self] in self?.slot.watch($0) },
+        claim: { [weak self] in self?.slot.claim($0) ?? false },
         register: { [weak self] id, seq, revision in
             guard let self else { return }
             self.reports[id] = (seq, revision)
