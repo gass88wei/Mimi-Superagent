@@ -254,7 +254,7 @@ extension ModelTests {
 }
 
 @available(macOS 14, *)
-private final class HighProtocol: URLProtocol, @unchecked Sendable {
+private final class HighProtocol: URLProtocol {
     static let reason: [String:Any] = ["type":"reasoning","id":"r","content":[["type":"reasoning_text","text":"fixture"]]]
     static let click: [String:Any] = ["type":"function_call","name":"click","arguments":"{\"x\":319,\"y\":7}",
                                       "call_id":"c","status":"completed"]

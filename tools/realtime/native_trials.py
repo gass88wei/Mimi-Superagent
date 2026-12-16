@@ -104,7 +104,7 @@ def clean(event, board=False):
         )
     )
     if kind == "network":
-        fields = {"seq", "at", "superseded", *NETWORK}
+        fields = {"seq", "at", "superseded", "http_status", "invalid_stream", *NETWORK}
     else:
         fields.update(("model_ms", "decode_ms"))
     fields.update(
@@ -182,6 +182,8 @@ def clean(event, board=False):
                 "invalid_decision",
                 "invalid_point",
                 "declined",
+                "stale_action",
+                "receipt_timeout",
                 "model_failed",
                 "post_failed",
                 "capture_failed",

@@ -444,6 +444,7 @@ private final class RTResponse: NSObject, URLSessionDataDelegate, @unchecked Sen
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         times["headers"] = CACurrentMediaTime()
+        if let http = response as? HTTPURLResponse { times["http_status"] = Double(http.statusCode) }
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             fail(RTModelError.rejected)
             completionHandler(.cancel)

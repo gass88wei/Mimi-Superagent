@@ -79,7 +79,16 @@ import WebKit
             <script type="module">
             \(scripts)
             const beam = mountPointerOverlay({root:document.body,img:document.getElementById("target")});
-            window.hit = payload => { beam.syncBounds(); beam.update(payload); };
+            const queued = [];
+            function flush() {
+              if (document.hidden) return;
+              beam.syncBounds();
+              for (const event of queued.splice(0)) {
+                if (event.expires >= Date.now()) beam.update(event.payload);
+              }
+            }
+            document.addEventListener('visibilitychange', flush);
+            window.hit = (payload, expires) => { queued.push({payload, expires}); flush(); };
             </script>
             """, baseURL: nil)
             return
@@ -237,7 +246,8 @@ import WebKit
             web.frame = CGRect(origin: .zero, size: frame.size)
             renderedAt = hit.at
             window.orderFrontRegardless()
-            web.evaluateJavaScript("window.hit(\(payload))") { [weak self] _, error in
+            let expires = (Date().timeIntervalSince1970 + 0.5 - (CACurrentMediaTime() - hit.at)) * 1000
+            web.evaluateJavaScript("window.hit(\(payload),\(expires))") { [weak self] _, error in
                 if error != nil { self?.omit("renderer error") }
             }
             return

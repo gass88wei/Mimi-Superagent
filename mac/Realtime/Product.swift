@@ -155,7 +155,18 @@ struct RTSessionExpiry {
             product.stop("target_exited")
         }
         Task {
-            do { try await product.start() }
+            do {
+                // The keychain dialog can still be releasing the user's mouse.
+                // No capture, model request or input is active during preparation.
+                if flags.contains("--key-lease") {
+                    try await Task.sleep(for: .seconds(2))
+                    guard !target.isTerminated, matches(pid, id), target.isActive else {
+                        product.stop("target_lost")
+                        return
+                    }
+                }
+                try await product.start()
+            }
             catch { product.stop("capture_failed") }
         }
         app.run()
