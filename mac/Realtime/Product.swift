@@ -135,7 +135,9 @@ struct RTSessionExpiry {
               !target.isTerminated, matches(pid, id) else { exit(2) }
 
         let product = RTProduct(pid: pid, windowID: id, key: key,
-            goal: "Click the center of the single bright blue square on this 16 by 16 grid. Output a click in image pixel coordinates.",
+            goal: flags.contains("--native-tools")
+                ? "Click the center of the single bright blue square in the 16x16 grid. Immediately repeat for each new blue square for 60 seconds. Only use mouse clicks inside that grid. No code or shortcuts. Stop when the grid has no blue square."
+                : "Click the center of the single bright blue square on this 16 by 16 grid. Output a click in image pixel coordinates.",
             limit: limit, seconds: seconds, optical: false, expiry: expiry,
             toolsEnabled: flags.contains("--native-tools"), emit: write,
             confirm: { _, _ in !target.isTerminated }, drained: {
