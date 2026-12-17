@@ -108,6 +108,12 @@ struct RTFrame: @unchecked Sendable {
   fileprivate let stride: Int
   fileprivate let pixels: Data
   var captureBounds: CGRect = .null
+  var windowLayers = [(UInt32,CGRect)]()
+  func windowAt(x: Int,y: Int) -> UInt32? {
+    let p = CGPoint(x:captureBounds.minX+(Double(x)+0.5)*captureBounds.width/Double(width),
+                    y:captureBounds.minY+(Double(y)+0.5)*captureBounds.height/Double(height))
+    return windowLayers.first { $0.1.contains(p) }?.0
+  }
   var displayBounds: CGRect = .null
   func sameGeometry(as other: RTFrame) -> Bool {
     binding == other.binding && width == other.width && height == other.height &&
@@ -445,6 +451,10 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     let initialBounds = lock.withLock { bounds }
     let captureBounds = initialBounds
     frame.captureBounds = captureBounds
+    if !workspace.isEmpty {
+      guard let order = workspaceWindows() else { return false }
+      frame.windowLayers = order.compactMap { id in workspaceFrames[id].map { (id,$0) } }
+    }
     frame.displayBounds = CGDisplayBounds(displayID ?? CGMainDisplayID())
     guard mode.deliver(frame, after: previous) else { return false }
     lock.lock()
@@ -698,7 +708,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       let end = c.op == "drag" ? point(c.x2, c.y2) : start
       let route = workspace.isEmpty ? nil : (keyboard ? keyboardWindow : taskWindow(at:start))
       let owner = route.flatMap { workspace[$0] }
-      guard workspace.isEmpty || (owner != nil && (keyboard || taskWindow(at:end) == route))
+      guard workspace.isEmpty || (owner != nil && (clickWindow == nil || clickWindow == route) && (keyboard || taskWindow(at:end) == route))
       else { completion(false,0); return }
       var batches = [[CGEvent]]()
       var cursor = c.text.unicodeScalars.startIndex

@@ -665,10 +665,10 @@ import QuartzCore
                     callID:first.callID, operation:"click", trigger:trigger)
                 task.decisions.append((batch.id,revision,first.op))
             } else {
-                guard task.bind != nil, batch.queue.allSatisfy({ $0.callID == first.callID &&
+                guard (task.bind != nil || task.bindVisual != nil), batch.queue.allSatisfy({ $0.callID == first.callID &&
                     ["click","doubleClick","rightClick","verify"].contains($0.dispatch ?? "") })
                 else { end("invalid_decision"); return }
-                task.plan = RTTaskPlan(stamp:task.stamp, request:batch.id, steps:batch.queue)
+                task.plan = RTTaskPlan(stamp:task.stamp, request:batch.id, steps:batch.queue, source:batch.source)
             }
             log("semantic_registered", batch, ["steps":batch.queue.count,
                 "target_id":task.semantic?.targetID ?? "dynamic", "trigger":task.semantic?.trigger ?? "once",
@@ -693,41 +693,95 @@ import QuartzCore
         kick()
     }
 
+    // Every ready node owns a coalescing worker. Search can overlap with a
+    // sibling's input. Only the selected candidate acquires the physical lane.
+    private func prepareCandidates(_ graph: RTTaskPlan, on sample: RTFrame) {
+        for i in graph.ready where task.semantic == nil || i != graph.index {
+            let step = graph.steps[i]
+            if task.candidates[i] == nil {
+                let adapter: RTVisualAdapter?
+                if let box = step.box { adapter = task.bindVisual?(graph.source,box) }
+                else { adapter = task.bind?(step.text) }
+                guard let adapter else { continue }
+                task.candidates[i] = RTCandidate(adapter)
+            }
+            guard let candidate = task.candidates[i], candidate.offered?.seq != sample.seq else { continue }
+            candidate.offered = sample
+            let job = RTTrackingJob(stamp:graph.stamp,sample:sample,base:candidate.result?.0,
+                previous:candidate.result?.1,adapter:candidate.adapter)
+            candidate.work.offer(job,compute:{ $0.compute() }) { [weak self,weak candidate] work,output in
+                guard let self, let candidate, self.task.candidates[i] === candidate,
+                      self.task.stamp == work.stamp else { return }
+                candidate.result = (work.sample,output.1)
+                self.kick()
+            }
+        }
+    }
+
+    private func releaseStep() {
+        queue.revokeLocal()
+        task.vision.registry.reset()
+        task.vision.tracking.discardPending()
+        task.vision.spatial.discardPending()
+        task.lastTrigger = nil
+        task.vision.adapter = nil
+        task.semantic = nil
+    }
+
     private func progress(on sample: RTFrame) {
-        guard final, queue.outstanding.isEmpty else { return }
+        guard final else { return }
         if var plan = task.plan {
             guard plan.stamp == task.stamp else { return }
-            if let id = plan.posted {
-                guard let record = task.history[id], record.delivery == .delivered,
-                      let down = record.down, sample.shown > down, sample.seq > record.seq else { return }
-                guard record.changedAt != nil else {
-                    reassess("Step #"+String(id)+" delivered without confirmed change. Check before continuing.")
-                    return
-                }
-                if plan.index + 1 == plan.steps.count {
-                    reassess("Plan exhausted. Verify the goal on the latest screen before done.")
-                    return
-                }
-                plan.index += 1
+            if let id = plan.posted, task.history[id]?.delivery == .delivered {
                 plan.posted = nil
-                task.plan = plan
-                task.semantic = nil
+                releaseStep()
             }
+            for (i,id) in plan.submitted where !plan.completed.contains(i) {
+                guard let record = task.history[id], record.delivery == .delivered,
+                      let down = record.down, sample.shown > down, sample.seq > record.seq,
+                      record.changedAt != nil else { continue }
+                plan.completed.insert(i)
+            }
+            task.plan = plan
+            prepareCandidates(plan,on:sample)
+            guard queue.outstanding.isEmpty, plan.posted == nil else { return }
             if task.semantic == nil {
-                guard let adapter = task.bind?(plan.step.text), let op = plan.step.dispatch else {
-                    reassess("Cannot bind the next target. Re-evaluate the current interface.")
+                let ready = plan.ready
+                if ready.isEmpty {
+                    if plan.completed.count == plan.steps.count {
+                        reassess("Plan exhausted. Check the latest image and verify the goal before done.")
+                    } else if plan.submitted.contains(where: { i,id in
+                        !plan.completed.contains(i) && sample.shown > (task.history[id]?.down ?? .infinity)
+                    }) {
+                        reassess("Input delivered without verified change. Check before continuing.")
+                    }
                     return
                 }
-                queue.revokeLocal()
-                task.vision.registry.reset()
-                task.vision.tracking.discardPending()
-                task.vision.spatial.discardPending()
-                task.lastTrigger = nil
+                var waiting = false
+                var selected: (Int,RTVisualAdapter,RTVisualTarget)?
+                for i in ready {
+                    guard let candidate = task.candidates[i] else { continue }
+                    guard let (source,target) = candidate.result, source.seq == sample.seq ||
+                        !source.changed(from:sample) else { waiting = true; continue }
+                    if let target, target.id == candidate.adapter.id {
+                        selected = (i,candidate.adapter,target)
+                        break
+                    }
+                }
+                guard let (i,adapter,target) = selected, let op = plan.steps[i].dispatch else {
+                    if !waiting { reassess("No ready target binds uniquely. Re-evaluate the current screen.") }
+                    return
+                }
+                task.candidates.removeValue(forKey:i)?.work.close()
+                plan.index = i
+                task.plan = plan
+                releaseStep()
                 task.vision.adapter = adapter
                 task.semantic = SemanticIntent(stamp:plan.stamp, request:plan.request,
                     targetID:adapter.id, callID:plan.step.callID, operation:op, trigger:"once")
-                event("step_bound",plan.request,revision,sample.seq,["step":plan.index,"op":op])
-                track(sample)
+                event("step_bound",plan.request,revision,sample.seq,["step":i,"op":op,"after":plan.parents(i)])
+                task.vision.registry.update(target,on:sample)
+                prepareSpatial()
                 return
             }
             if task.vision.registry.unavailable == task.vision.registry.epoch {
@@ -738,8 +792,12 @@ import QuartzCore
                 guard let solution = task.vision.registry.solution,
                       solution.job.sample.seq == sample.seq, current(sample) else { return }
                 let matched = task.vision.adapter?.validate(sample,solution.command) == true
-                reassess(matched ? "Final named control is present. Verify task completion." :
-                    "Final condition unverified. Inspect the latest screen.")
+                guard matched else { reassess("Presence check failed. Inspect the latest screen."); return }
+                plan.completed.insert(plan.index)
+                task.plan = plan
+                event("step_verified",plan.request,revision,sample.seq,["step":plan.index])
+                releaseStep()
+                kick()
                 return
             }
         }
@@ -762,7 +820,7 @@ import QuartzCore
                 last.key != plan.job.target.actionKey
             else { return false }
         }
-        if let last = task.lastClick, let previous = task.history[last.id] {
+        if task.plan == nil, let last = task.lastClick, let previous = task.history[last.id] {
             guard let down = previous.down, plan.job.sample.shown > down else { return false }
         }
         return true
@@ -816,7 +874,7 @@ import QuartzCore
                 self.end("deadline")
                 return
             }
-            self.submit(input, batch: nil, window: nil, pipelined: false)
+            self.submit(input, batch: nil, window: self.task.vision.adapter?.window, pipelined: false)
         }
     }
 
@@ -1134,16 +1192,21 @@ import QuartzCore
             turn.last = input
             turn.childAttempted = false
         } else if let target = task.vision.registry.target {
-            task.plan?.posted = input.id
+            if var graph = task.plan {
+                graph.posted = input.id
+                graph.submitted[graph.index] = input.id
+                task.plan = graph
+            }
             task.lastTrigger = (target.id, target.actionKey, task.vision.registry.epoch)
         }
+        let parents = task.plan.map { graph in graph.parents(graph.index).compactMap { graph.submitted[$0] } } ?? []
         task.history[input.id] = RTActionRecord(
             id: input.id, request: input.request, revision: input.revision,
             seq: input.source.seq, target: input.targetID, targetEpoch: input.targetEpoch,
             geometry: task.vision.geometryEpoch, operation: command.op, x: command.x, y: command.y,
-            dependency: dependency, step: input.local ? task.plan?.index : nil)
+            dependency: task.plan == nil ? dependency : parents.last, prerequisites:parents, step: input.local ? task.plan?.index : nil)
         queue.outstanding[input.id] = input
-        retireFeedback()
+        if task.plan == nil { retireFeedback() }
         queue.feedback[input.id] = input
         report(
             "post", input,

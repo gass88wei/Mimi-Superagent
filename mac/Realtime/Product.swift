@@ -39,14 +39,22 @@ struct RTSessionExpiry {
         var inputSettings = environment
         if toolsEnabled { inputSettings["MIMI_RT_POLICY"] = "full" }
         let encoder = RTIngress(environment:inputSettings)
-        runtime = RTRuntime(surface: RTSurface(pid: pid, windowID: windowID, displayID: displayID, workspace: workspace, deadline:deadline),
+        let surface = RTSurface(pid: pid, windowID: windowID, displayID: displayID, workspace: workspace, deadline:deadline)
+        runtime = RTRuntime(surface:surface,
                             model: RTModel(key: key, environment: environment, toolsEnabled: toolsEnabled,
                                            desktop: displayID != nil, workspace: !workspace.isEmpty, effort: effort,
                                            tracking:adapter.map { ($0.id,$0.description) }, encoder:encoder),
                             goal:goal, adapter:adapter,
                             bind: displayID == nil && adapter == nil ? { title in
                                 RTNamedButton(pid:pid,title:title,buttonsOnly:false).adapter
-                            } : nil, encoding:RTEncodingPort(offer:encoder.offer,cancel:encoder.cancel),
+                            } : nil,
+                            bindVisual: { [weak surface] frame, box in
+                                guard let surface, box.count == 4 else { return nil }
+                                let center = RTCommand(op:"click",x:(box[0]+box[2])/2,y:(box[1]+box[3])/2)
+                                let window = surface.desktop ? frame.windowAt(x:center.x,y:center.y) : nil
+                                guard !surface.desktop || (window != nil && !workspace.isEmpty) else { return nil }
+                                return RTVisualBinding.make(source:frame,box:box,surface:surface,window:window)
+                            }, encoding:RTEncodingPort(offer:encoder.offer,cancel:encoder.cancel),
                             deadline:deadline, emit: { event in
             observer?.ingest(event)
             if event["kind"] as? String == "stopped" { observer?.stop() }

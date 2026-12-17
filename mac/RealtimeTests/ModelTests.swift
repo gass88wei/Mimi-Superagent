@@ -380,6 +380,12 @@ extension ModelTests {
             let newRequest = try other.makeRequest(goal:"separate", width:8,height:4, base64:"AQ==")
             let newBody = try JSONSerialization.jsonObject(with:newRequest.httpBody!) as! [String:Any]
             precondition((newBody["tools"] as! [[String:Any]]).contains { $0["name"] as? String == "target_plan" })
+            let graph = #"{"steps":[{"operation":"click","title":"join","after":[1,2]},{"operation":"click","title":"a","after":[],"box":[0,1,3,5]},{"operation":"click","title":"b","after":[]}]}"#
+            let nodes = try RTToolStream.plan(id:"dag",arguments:graph)
+            precondition(nodes[0].after == [1,2] && nodes[1].box == [0,1,3,5])
+            for invalid in ["[0]","[1,1]","[3]","[true]"] {
+                precondition((try? RTToolStream.plan(id:"dag",arguments:graph.replacingOccurrences(of:"[1,2]",with:invalid))) == nil)
+            }
             let plans = RTResponseItems()
             let args = #"{"steps":[{"title":"Next","operation":"click"},{"title":"Finish","operation":"verify"}]}"#
             let call = ["type":"function_call","name":"target_plan","call_id":"p","arguments":args]

@@ -32,6 +32,12 @@ private final class HeldResponse: URLProtocol {
         send(["type": "response.output_item.done", "output_index": items.count, "item": item])
         items.append(item)
     }
+    func visualPlan() {
+        let item: [String:Any] = ["type":"function_call","name":"target_plan","call_id":"visual",
+            "arguments":#"{"steps":[{"title":"icon","operation":"click","box":[1,1,3,3],"after":[]}]}"#]
+        send(["type":"response.output_item.done","output_index":0,"item":item])
+        items.append(item)
+    }
     func complete() {
         send([
             "type": "response.completed", "response": ["output": items, "status": "completed"] as [String: Any],
@@ -55,6 +61,7 @@ private final class HeldResponse: URLProtocol {
     func start(onFrame: @escaping (RTFrame) -> Void, onStop: @escaping (String) -> Void) async throws {
         self.onFrame = onFrame
     }
+    func showFrame(_ frame: RTFrame) { onFrame?(frame) }
     func show(_ seq: Int) {
         let now = CACurrentMediaTime()
         onFrame?(
@@ -112,6 +119,26 @@ private final class HeldResponse: URLProtocol {
 
     static func main() async throws {
         coalescing()
+        let binding = UUID()
+        func scene(_ positions: [Int]) -> RTFrame {
+            var data = Data(repeating:0,count:64*12)
+            for x in positions {
+                for y in 1...3 { data[64*y+4*x] = UInt8(y*40) }
+            }
+            var f = RTFrame.fixture(seq:1,shown:1,width:16,height:12,binding:binding,stride:64,pixels:data)
+            f.captureBounds = CGRect(x:-80,y:0,width:8,height:6)
+            f.windowLayers = [(42,CGRect(x:-80,y:0,width:5,height:6)),(43,CGRect(x:-75,y:0,width:3,height:6))]
+            return f
+        }
+        let port = RecordedSurface()
+        let visual = RTVisualBinding.make(source:scene([2]),box:[1,1,3,3],surface:port,window:42)!
+        let target = visual.analyze(scene([7]),nil,.zero)!
+        let point = target.solve(nil)!
+        precondition(point.x == 7 && point.y == 2 && visual.validate(scene([7]),point))
+        precondition(visual.analyze(scene([4,7]),nil,.zero) == nil)
+        precondition(visual.analyze(scene([]),nil,.zero) == nil)
+        precondition(!visual.validate(scene([12]),RTCommand(op:"click",x:12,y:2)))
+        print("Translated visual binding, duplicates, disappearance and window fence PASS")
         let watchdog = Task.detached {
             try await Task.sleep(for: .seconds(10))
             fatalError("transport did not dispatch while predecessor held")
@@ -131,6 +158,21 @@ private final class HeldResponse: URLProtocol {
         var rows = [[String: Any]]()
         #if !MIMI_PIPELINE_LOOPBACK
             var requests = HeldResponse.requests.stream.makeAsyncIterator()
+            let visualModel = RTModel(key:"fixture",environment:[:],configuration:config,
+                                      toolsEnabled:true,desktop:true,workspace:true)
+            let live = RTRuntime(surface:port, model:visualModel,goal:"select icon",bindVisual:{ source, box in
+                RTVisualBinding.make(source:source,box:box,surface:port,window:42)
+            },emit:{ _ in },confirm:{ _,_ in true })
+            try await live.start()
+            port.showFrame(scene([2]))
+            let response = await requests.next()!
+            response.visualPlan()
+            await until { port.posts == [2] }
+            response.complete()
+            port.callbacks[0](true,port.downTimes[0])
+            await until { live.context.actions.outstanding.isEmpty }
+            live.stop("manual")
+            print("Workspace SSE to visual plan to recorded input PASS")
         #endif
         let session = RTRuntime(
             surface: surface, model: model, goal: "test", emit: { rows.append($0) },

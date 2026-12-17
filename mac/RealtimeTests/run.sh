@@ -18,7 +18,7 @@ run_suite ToolCalls "$src/ToolCalls.swift"
 run_suite Frame "$src"/{ToolCalls,Surface}.swift
 run_suite Model "$src"/{ToolCalls,Surface,Ingress,Model}.swift
 run_suite Runtime "$src/TaskContext.swift" "$src/Runtime.swift" "$src/HighLoop.swift" ConcurrencyCases.swift PersistentCases.swift
-run_suite Pipeline "$src"/{ToolCalls,Surface,Ingress,Model,Runtime,HighLoop,TaskContext}.swift
+run_suite Pipeline "$src"/{ToolCalls,Surface,Ingress,Model,Runtime,HighLoop,TaskContext,VisualBinding}.swift
 run_suite Voice "$src/Voice.swift"
 run_suite KeyLease "$src/KeyLease.swift"
 run_suite Ingress "$src"/{ToolCalls,Surface,Ingress}.swift

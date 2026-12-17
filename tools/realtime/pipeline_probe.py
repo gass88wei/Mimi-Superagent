@@ -97,7 +97,7 @@ async def main():
         parser.error("expected a positive run count")
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / "PipelineProbe"
-        sources = ["ToolCalls", "Surface", "Ingress", "Model", "Runtime", "HighLoop", "TaskContext"]
+        sources = ["ToolCalls", "Surface", "Ingress", "Model", "Runtime", "HighLoop", "TaskContext", "VisualBinding"]
         subprocess.run([
             "swiftc", "-swift-version", "5", "-target", "arm64-apple-macosx12.0",
             "-D", "MIMI_REALTIME", "-D", "MIMI_FRAME_TESTS", "-D", "MIMI_PIPELINE_LOOPBACK",

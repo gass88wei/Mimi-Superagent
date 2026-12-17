@@ -17,6 +17,7 @@ struct RTVisualAdapter: Sendable {
     let token = UUID()
     let id: String
     let description: String
+    var window: UInt32? = nil
     var validate: @MainActor @Sendable (RTFrame, RTCommand) -> Bool = { _, _ in true }
     let analyze: @Sendable (RTFrame, RTVisualTarget?, CGRect) -> RTVisualTarget?
 }
@@ -72,9 +73,27 @@ struct RTTaskPlan {
     let stamp: RTTaskStamp
     let request: Int
     let steps: [RTCommand]
+    let source: RTFrame
+    var completed = Set<Int>()
+    var submitted = [Int:Int]()
     var index = 0
+    func parents(_ i: Int) -> [Int] { steps[i].after ?? (i == 0 ? [] : [i-1]) }
+    var ready: [Int] {
+        steps.indices.filter { i in
+            !completed.contains(i) && submitted[i] == nil && parents(i).allSatisfy(completed.contains)
+        }
+    }
     var posted: Int?
     var step: RTCommand { steps[index] }
+}
+
+@available(macOS 14, *)
+@MainActor final class RTCandidate {
+    let adapter: RTVisualAdapter
+    let work = RTLatestWork<RTTrackingJob, (CGRect?,RTVisualTarget?)>()
+    var offered: RTFrame?
+    var result: (RTFrame,RTVisualTarget?)?
+    init(_ adapter: RTVisualAdapter) { self.adapter = adapter }
 }
 
 @available(macOS 14, *)
@@ -211,6 +230,7 @@ struct RTActionRecord {
     let operation: String
     let x, y: Int
     let dependency: Int?
+    var prerequisites: [Int] = []
     var step: Int?
     var delivery = Delivery.posted
     var down: Double?
@@ -237,11 +257,18 @@ struct RTActionRecord {
     var ready: Bool
     var started = false
     var cancelled = false
+    var bindVisual: ((RTFrame,[Int]) -> RTVisualAdapter?)?
     var bind: ((String) -> RTVisualAdapter?)?
     var plan: RTTaskPlan?
+    var candidates = [Int:RTCandidate]()
+    func resetCandidates() {
+        for candidate in candidates.values { candidate.work.close() }
+        candidates.removeAll()
+    }
     var completed = false
     var semantic: SemanticIntent?
     func clearPlan() {
+        resetCandidates()
         if plan != nil {
             vision.adapter = nil
             vision.tracking.discardPending()

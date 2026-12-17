@@ -2,16 +2,53 @@ import AppKit
 import QuartzCore
 import WebKit
 
+// Keep the drawing lane in posting order without blocking physical input.
+// A late acknowledgement must not erase a newer action or reverse its trail.
+struct RTBeamEvents {
+    private var ids = [Int]()
+    private var receipts = [Int:[String:Any]]()
+    private var posts = [Int:[String:Any]]()
+    private var newest = -1
+    mutating func accept(_ event: [String:Any]) -> [[String:Any]] {
+        guard let kind = event["kind"] as? String,
+              let id = event["action_id"] as? Int ?? event["seq"] as? Int else { return [] }
+        if kind == "post" {
+            guard id > newest else { return [] }
+            newest = id
+            let op = event["op"] as? String ?? "click"
+            guard !["pressKey","typeText"].contains(op) else { return [] }
+            ids.append(id)
+            posts[id] = event
+            return op == "drag" ? [event] : []
+        }
+        guard let post = posts[id] else { return [] }
+        if kind == "motion" { return post["op"] as? String == "drag" ? [event] : [] }
+        guard kind == "receipt", receipts[id] == nil else { return [] }
+        receipts[id] = event
+        var result = [[String:Any]]()
+        while let first = ids.first, let receipt = receipts.removeValue(forKey:first),
+              let sent = posts.removeValue(forKey:first) {
+            ids.removeFirst()
+            if sent["op"] as? String == "drag" { result.append(receipt) }
+            else if receipt["ok"] as? Bool == true { result += [sent,receipt] }
+        }
+        return result
+    }
+}
+
 @available(macOS 14.0, *)
 @MainActor final class RTOptical: NSObject, WKNavigationDelegate {
     private let pid: Int32
     private let windowID: UInt32
     private let displayID: CGDirectDisplayID?
     private let binding: CGRect?
+    private var trail = RTBeamEvents()
+    private var backlog = [[String:Any]]()
     private var dimensions: CGSize?
     private var frameSeq = -1
     private var newest = -1
     private var sampleSequence = 0
+    private var lastSampleTime = 0.0
     private var pending: (x: Int, y: Int, size: CGSize, at: Double, op: String)?
     private var payload: String?
     private var confirmed: (point: CGPoint, extent: CGSize, at: Double)?
@@ -112,6 +149,9 @@ import WebKit
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === web else { return }
         ready = true
+        let events = backlog
+        backlog.removeAll()
+        for event in events { drawEvent(event) }
         render()
     }
 
@@ -128,7 +168,22 @@ import WebKit
             if event["reason"] as? String != "done" || confirmed == nil { stop() }
             return
         }
-        guard let seq = event["seq"] as? Int, seq >= 0 else { return }
+        if kind == "frame" { drawEvent(event); return }
+        var packet = event
+        if kind == "post" { packet["viewport"] = dimensions }
+        let ordered = trail.accept(packet)
+        if !ready {
+            let cutoff = CACurrentMediaTime() - 0.5
+            backlog.removeAll { ($0["at"] as? Double ?? 0) < cutoff }
+            backlog += ordered
+            return
+        }
+        for item in ordered { drawEvent(item) }
+    }
+
+    private func drawEvent(_ event: [String:Any]) {
+        guard let kind = event["kind"] as? String,
+              let seq = event["seq"] as? Int, seq >= 0 else { return }
         let action = event["action_id"] as? Int ?? seq
         switch kind {
         case "frame":
@@ -143,7 +198,7 @@ import WebKit
             guard action > newest else { return }
             newest = action
             pending = nil
-            guard let size = dimensions, let x = event["x"] as? Int, let y = event["y"] as? Int,
+            guard let size = event["viewport"] as? CGSize ?? dimensions, let x = event["x"] as? Int, let y = event["y"] as? Int,
                   x >= 0, y >= 0, CGFloat(x) < size.width, CGFloat(y) < size.height else { return }
             let op = event["op"] as? String ?? "click"
             guard !["pressKey","typeText"].contains(op) else { return }
@@ -151,7 +206,9 @@ import WebKit
         case "motion", "receipt":
             guard action == newest, let post = pending else { return }
             let now = CACurrentMediaTime()
-            let at = event["at"] as? Double ?? now
+            let receiptTime = event["at"] as? Double ?? now
+            let down = event["down"] as? Double ?? 0
+            let at = kind == "receipt" && down >= post.at && down <= receiptTime ? down : receiptTime
             let drag = post.op == "drag"
             let state: String
             let p: CGPoint
@@ -171,8 +228,9 @@ import WebKit
             if displayID != nil {
                 sampleSequence += 1
                 var sample: [String:Any] = ["x":p.x + 0.5,"y":p.y + 0.5,"state":state,"confirmed":true,
-                     "seq":sampleSequence,"action_id":action,"monotonic_ms":at * 1000,
+                     "seq":sampleSequence,"action_id":action,"monotonic_ms":max(at,lastSampleTime.nextUp) * 1000,
                      "source_kind":"observed_execution","scene_generation":1,"window_generation":1]
+                lastSampleTime = max(at,lastSampleTime.nextUp)
                 if drag { sample["drag_origin"] = ["x":Double(post.x)+0.5,"y":Double(post.y)+0.5] }
                 let packet: [String:Any] = ["version":"browser-pointer-batch/1","events":[sample],
                     "handle":"mac","generation":1,"scene_generation":1,"window_generation":1,
@@ -295,6 +353,8 @@ import WebKit
 
     func stop() {
         ended = true
+        trail = RTBeamEvents()
+        backlog.removeAll()
         pending = nil
         confirmed = nil
         watchdog?.cancel()

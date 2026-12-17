@@ -166,7 +166,8 @@ extension RTSurface: RTInputSurface {}
     private var stopped: Bool { get { context.cancelled } set { context.cancelled = newValue } }
 
     init(surface: any RTInputSurface, model: RTModel, goal: String,
-         adapter: RTVisualAdapter? = nil, bind: ((String) -> RTVisualAdapter?)? = nil, encoding: RTEncodingPort? = nil, deadline: @escaping () -> Double? = { nil },
+         adapter: RTVisualAdapter? = nil, bind: ((String) -> RTVisualAdapter?)? = nil,
+         bindVisual: ((RTFrame,[Int]) -> RTVisualAdapter?)? = nil, encoding: RTEncodingPort? = nil, deadline: @escaping () -> Double? = { nil },
          emit: @escaping ([String: Any]) -> Void,
          confirm: @escaping (Int, Int) async -> Bool,
          waitForFeedback: Bool = true, drained: @escaping () -> Void = {}) {
@@ -178,6 +179,7 @@ extension RTSurface: RTInputSurface {}
             authorize:confirm, deadline:deadline,
             encoding:encoding ?? RTEncodingPort(offer:{ frame in model.preencode(frame) }, cancel:{}))
         self.context.bind = bind
+        self.context.bindVisual = bindVisual
         self.emit = emit
         self.confirm = confirm
     }

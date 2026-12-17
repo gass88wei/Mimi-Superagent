@@ -6,6 +6,48 @@ extension RuntimeTests {
     static func persistentCases() async throws {
         do {
             let surface = RTSurface()
+            surface.desktop = true
+            let model = RTModel()
+            model.high = true
+            var events = [[String:Any]]()
+            let runtime = RTRuntime(surface:surface,model:model,goal:"parallel controls",bindVisual:{ _,box in
+                let key = String(box[0])
+                return RTVisualAdapter(id:key,description:key,window:UInt32(box[0])) { _,_,_ in
+                    RTVisualTarget(id:key,bounds:CGRect(x:1,y:1,width:8,height:8),
+                        signature:Data([1]),actionKey:Data([1])) { _ in RTCommand(op:"click",x:3,y:3) }
+                }
+            },emit:{ events.append($0) },confirm:{ _,_ in true })
+            try await runtime.start()
+            surface.frame(RTFrame(seq:1,scene:1))
+            await until { model.calls == [1] }
+            let nodes = [[1,2],[],[]].enumerated().map { i,parents -> RTCommand in
+                var c = RTCommand(op:"target_plan",text:"control",callID:"g",dispatch:"click")
+                c.after = parents
+                c.box = [10+i,1,15+i,7]
+                return c
+            }
+            model.emit(nodes,request:1)
+            await until { surface.posts.count == 1 }
+            surface.callbacks[0](true,CACurrentMediaTime())
+            await until { surface.posts.count == 2 }
+            precondition(Set(surface.postedWindows.compactMap { $0 }) == [11,12])
+            let down = CACurrentMediaTime()
+            surface.frame(RTFrame(seq:2,scene:2))
+            await until { runtime.context.vision.current?.seq == 2 }
+            precondition(surface.posts.count == 2)
+            surface.callbacks[1](true,down)
+            await until { surface.posts.count == 3 }
+            precondition(surface.postedWindows[2] == 10 && model.calls == [1])
+            precondition(Set(runtime.context.history[3]!.prerequisites) == [1,2])
+            precondition(events.filter { $0["kind"] as? String == "post" }.count == 3)
+            surface.callbacks[2](true,CACurrentMediaTime())
+            model.finish(request:1)
+            await until { runtime.context.actions.outstanding.isEmpty }
+            runtime.stop("manual")
+            print("Independent roots, cross-window routing and two-parent join PASS")
+        }
+        do {
+            let surface = RTSurface()
             let model = RTModel()
             model.high = true
             var labels = [String]()
@@ -56,7 +98,7 @@ extension RuntimeTests {
             surface.frame(RTFrame(seq:1,scene:1))
             await until { model.calls == [1] }
             model.emit([RTCommand(op:"target_plan",text:"Absent",callID:"p",dispatch:"click")],request:1)
-            await until { runtime.context.vision.registry.unavailable != nil }
+            await until { runtime.context.candidates[0]?.result != nil }
             model.finish(request:1)
             await until { model.calls == [1,1] }
             precondition(surface.posts.isEmpty && runtime.context.plan == nil)

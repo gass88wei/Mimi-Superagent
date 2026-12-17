@@ -857,7 +857,9 @@ final class RTModel: @unchecked Sendable {
             let shortcuts = workspace
                 ? "Click the intended field first and wait for its next image. Keyboard input targets the last clicked task window only. " + windowKeys
                 : desktop ? "Keyboard commands apply to the focused window on the selected display." : windowKeys
-            let planHint = desktop ? "" : "For a known sequence of named controls (buttons, checkboxes, radio buttons, links or text fields), use target_plan alone. Each step depends on its predecessor. Never include a step whose execution depends on an unknown choice. Derive each title from the task and visible UI. Verify the final effect before done. Use ordinary tools when a binding is ambiguous. "
+            let planHint = (workspace ? "For target_plan across selected windows, include a visible box for every step. " :
+                desktop ? "" : "Use exact accessible titles or visual boxes for custom controls. ") +
+                (desktop && !workspace ? "" : "Use target_plan alone for known actions. Include every dependency in after. Never speculate about unknown choices. A visual box must be unique, centered on a safe hit and visible now. Verify effects before done. ")
             let dispatch = """
             Only for independent plain clicks on separate, stable controls in the same foreground window,
             set dispatch to independent. Each must be safe regardless of the other clicks' effects.
@@ -928,7 +930,7 @@ final class RTModel: @unchecked Sendable {
         let body: [String:Any] = ["model":requestedModel, "stream":true, "reasoning":["effort":effort.rawValue],
             "input":input, "tool_choice":"required",
             "tools":tracking != nil ? tools.filter { ["follow_target","done","stop"].contains($0["name"] as? String ?? "") }
-                : (desktop ? tools : tools + [RTToolStream.planTool]),
+                : (desktop && !workspace ? tools : tools + [RTToolStream.planTool]),
             "instructions":prompt]
         return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys,.withoutEscapingSlashes])
     }
@@ -962,7 +964,17 @@ final class RTModel: @unchecked Sendable {
         times["encoded_bytes"] = Double(prepared.images.reduce(0) { $0 + $1.base64.utf8.count })
         func mapped(_ batch: [RTCommand]) throws -> [RTCommand] {
             try batch.map { c -> RTCommand in
-                if c.op == "target_plan" && self.high && !self.desktop && self.tracking == nil { return c }
+                if c.op == "target_plan" && self.high && (!self.desktop || self.workspace) && self.tracking == nil {
+                    guard let box = c.box else {
+                        guard !self.workspace else { throw RTModelError.invalidAction }
+                        return c
+                    }
+                    let a = try prepared.sourcePoint(x:box[0],y:box[1])
+                    let b = try prepared.sourcePoint(x:box[2],y:box[3])
+                    var mapped = c
+                    mapped.box = [a.0,a.1,b.0,b.1]
+                    return mapped
+                }
                 if self.tracking != nil {
                     guard ["follow_target","done","stop"].contains(c.op) else { throw RTModelError.invalidAction }
                     return c
@@ -977,7 +989,7 @@ final class RTModel: @unchecked Sendable {
         }
         let items = high ? RTResponseItems() : nil
         items?.targetID = tracking?.id
-        items?.plansEnabled = !desktop && tracking == nil
+        items?.plansEnabled = (!desktop || workspace) && tracking == nil
         items?.deliver = { batch in
             let commands = try mapped(batch)
             deliver?(commands)

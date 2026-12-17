@@ -9,6 +9,8 @@ struct RTCommand: Sendable, Equatable {
     let modifiers: [String]
     let callID: String
     let dispatch: String?
+    var after: [Int]? = nil
+    var box: [Int]? = nil
     var independentClick: Bool {
         op == "click" && modifiers.isEmpty && (dispatch == "independent" || dispatch == "independent_last")
     }
@@ -149,33 +151,72 @@ private struct Literals {
 
 @available(macOS 14.0, *)
 struct RTToolStream {
-    // One sealed function item carries a dependency chain. No coordinates or code.
+    // A sealed plan binds to the request image. References are zero-based step indices.
     static var planTool: [String:Any] {
         let fields: [String:Any] = [
             "title":["type":"string"],
+            "after":["type":"array","items":["type":"integer"]] as [String:Any],
+            "box":["type":"array","items":["type":"integer"]] as [String:Any],
             "operation":["type":"string","enum":["click","doubleClick","rightClick","verify"]]
         ]
         let step: [String:Any] = ["type":"object","properties":fields,
             "required":["title","operation"],"additionalProperties":false]
         return ["type":"function","name":"target_plan",
-            "description":"Ordered actions on unique enabled controls by exact accessible title. Each later step requires a new screen and the named control. Optional final verify only checks control presence. Submit alone.",
+            "description":"Submit alone. Use exact control titles or a tight distinctive visual box [left,top,right,bottom] inclusive with the intended click at its center. Box refers to the current image. after lists zero-based prerequisites, [] for independent roots. Omit after for sequential steps. verify checks presence without clicking.",
             "parameters":["type":"object","properties":["steps":["type":"array","items":step]],
                           "required":["steps"],"additionalProperties":false] as [String:Any]]
     }
 
     static func plan(id: String, arguments: String) throws -> [RTCommand] {
         guard let object = try JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String:Any],
-              object.count == 1, let steps = object["steps"] as? [[String:String]], !steps.isEmpty
+              object.count == 1, let steps = object["steps"] as? [[String:Any]], !steps.isEmpty
         else { throw ToolError.invalid }
-        return try steps.enumerated().map { index, step in
-            guard step.count == 2, let title = step["title"],
-                  !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
-                  let op = step["operation"],
-                  ["click","doubleClick","rightClick"].contains(op) ||
-                    (op == "verify" && index > 0 && index == steps.count - 1)
-            else { throw ToolError.invalid }
-            return RTCommand(op:"target_plan", text:title, callID:id, dispatch:op)
+        func integers(_ value: Any?) throws -> [Int]? {
+            guard let value else { return nil }
+            guard let numbers = value as? [NSNumber] else { throw ToolError.invalid }
+            return try numbers.map {
+                guard CFGetTypeID($0) != CFBooleanGetTypeID(), let n = Int($0.stringValue), n >= 0
+                else { throw ToolError.invalid }
+                return n
+            }
         }
+        let commands = try steps.enumerated().map { index, step -> RTCommand in
+            guard Set(step.keys).isSubset(of:["title","operation","after","box"]),
+                  let title = step["title"] as? String,
+                  !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+                  let op = step["operation"] as? String,
+                  ["click","doubleClick","rightClick","verify"].contains(op)
+            else { throw ToolError.invalid }
+            var command = RTCommand(op:"target_plan",text:title,callID:id,dispatch:op)
+            command.after = try integers(step["after"]) ?? (index == 0 ? [] : [index-1])
+            if let box = try integers(step["box"]) {
+                guard box.count == 4, box[0] < box[2], box[1] < box[3] else { throw ToolError.invalid }
+                command.box = box
+            }
+            return command
+        }
+        var incoming = commands.map { $0.after!.count }
+        var edges = Array(repeating:[Int](),count:commands.count)
+        for (i,c) in commands.enumerated() {
+            let parents = c.after!
+            guard Set(parents).count == parents.count else { throw ToolError.invalid }
+            for j in parents {
+                guard commands.indices.contains(j) else { throw ToolError.invalid }
+                edges[j].append(i)
+            }
+        }
+        var ready = incoming.indices.filter { incoming[$0] == 0 }
+        var count = 0
+        while let i = ready.popLast() {
+            count += 1
+            for j in edges[i] {
+                incoming[j] -= 1
+                if incoming[j] == 0 { ready.append(j) }
+            }
+        }
+        guard count == commands.count, commands.contains(where: { $0.dispatch != "verify" })
+        else { throw ToolError.invalid }
+        return commands
     }
 
     private struct Call {
