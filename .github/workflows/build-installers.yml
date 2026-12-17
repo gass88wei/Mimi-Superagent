@@ -1,4 +1,4 @@
-name: Build Installers
+name: Build Linux Packages
 
 on:
   push:
@@ -11,32 +11,107 @@ permissions:
 
 jobs:
   linux-web:
-    name: Linux x64 Web 工作区 (.tar.gz)
+    name: Linux x64 Web 工作区（自包含）
     if: github.ref_type != 'tag'
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Build Linux web package
+      - name: Build self-contained Linux web package
         run: |
           set -euo pipefail
           VERSION="0.1.18-1811"
           PKG="Mimi-${VERSION}-linux-x64-web"
           STAGE="$RUNNER_TEMP/$PKG"
           DIST="$RUNNER_TEMP/dist-linux-web"
-          mkdir -p "$STAGE" "$DIST"
+          PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-x86_64-unknown-linux-gnu-install_only.tar.gz"
+          KERNEL_URL="https://codeload.github.com/NousResearch/hermes-agent/tar.gz/c07501ec411b5364e5b12b7258c25a6a4c758545"
+          KERNEL_SHA="400f709e740521c52f78c5af8e1360016319b0d74d633ff7c70fddc473831ba2"
+          mkdir -p "$STAGE/kernel" "$DIST"
+
+          echo "== 1. 复制源码（排除测试/移动端/桌面源码） =="
           rsync -a \
             --exclude='.git' --exclude='.github' --exclude='__pycache__' \
             --exclude='.pytest_cache' --exclude='node_modules' \
             --exclude='frontend/tests' --exclude='backend/tests' \
             backend frontend mac tools requirements-convergence.txt LICENSE NOTICE.md README.md \
             "$STAGE/"
+
+          echo "== 2. 内置独立 Python 运行时 =="
+          curl -fsSL "$PY_URL" -o "$RUNNER_TEMP/python.tar.gz"
+          tar -xzf "$RUNNER_TEMP/python.tar.gz" -C "$STAGE"
+          "$STAGE/python/bin/python3" --version
+          "$STAGE/python/bin/python3" -m pip --version
+
+          echo "== 3. 内置固定内核归档 =="
+          curl -fsSL "$KERNEL_URL" -o "$STAGE/kernel/hermes-agent.tar.gz"
+          echo "$KERNEL_SHA  $STAGE/kernel/hermes-agent.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/kernel-src"
+          tar -xzf "$STAGE/kernel/hermes-agent.tar.gz" -C "$RUNNER_TEMP/kernel-src"
+          KERNEL_DIR="$(find "$RUNNER_TEMP/kernel-src" -maxdepth 1 -mindepth 1 -type d | head -n1)"
+          test -f "$KERNEL_DIR/pyproject.toml"
+
+          echo "== 4. 生成内核依赖清单（与 setup_runtime.sh 相同规则） =="
+          "$STAGE/python/bin/python3" - "$KERNEL_DIR/pyproject.toml" "$RUNNER_TEMP/hermes-requirements.txt" requirements-convergence.txt <<'PYDEPS'
+          import pathlib, sys, tomllib
+          try:
+              from packaging.requirements import Requirement
+              from packaging.utils import canonicalize_name
+          except ImportError:
+              from pip._vendor.packaging.requirements import Requirement
+              from pip._vendor.packaging.utils import canonicalize_name
+
+          metadata = tomllib.loads(pathlib.Path(sys.argv[1]).read_text())
+          project = metadata['project']
+          aiohttp = [item for item in project['optional-dependencies']['homeassistant']
+                     if canonicalize_name(Requirement(item).name) == 'aiohttp'
+                     and str(Requirement(item).specifier).startswith('==')]
+          if len(aiohttp) != 1:
+              raise SystemExit('Pinned kernel aiohttp dependency missing; check kernel metadata.')
+          pins = {}
+          for line in pathlib.Path(sys.argv[3]).read_text().splitlines():
+              line = line.split(' #', 1)[0].strip()
+              if not line or line.startswith('#'):
+                  continue
+              req = Requirement(line)
+              specs = list(req.specifier)
+              if req.url or len(specs) != 1 or specs[0].operator != '==' or '*' in specs[0].version:
+                  raise SystemExit(f'Mimi direct dependency must be an exact pin: {line}')
+              if req.marker and not req.marker.evaluate():
+                  continue
+              name = canonicalize_name(req.name)
+              if name in pins and pins[name] != str(req.specifier):
+                  raise SystemExit(f'Conflicting Mimi direct pins: {name}')
+              pins[name] = str(req.specifier)
+
+          requirements = []
+          for item in project['dependencies'] + aiohttp:
+              req = Requirement(item)
+              name = canonicalize_name(req.name)
+              if name in pins:
+                  original = str(req)
+                  req.specifier = type(req.specifier)(pins[name])
+                  print(f'Mimi direct pin authority: {original} -> {req}', file=sys.stderr)
+                  item = str(req)
+              requirements.append(item)
+          pathlib.Path(sys.argv[2]).write_text('\n'.join(requirements) + '\n')
+          PYDEPS
+          wc -l "$RUNNER_TEMP/hermes-requirements.txt"
+
+          echo "== 5. 安装全部依赖到包内 site-packages =="
+          mkdir -p "$STAGE/site-packages"
+          "$STAGE/python/bin/python3" -m pip install --no-cache-dir --disable-pip-version-check \
+            --target "$STAGE/site-packages" \
+            -r "$RUNNER_TEMP/hermes-requirements.txt" -r requirements-convergence.txt
+          du -sh "$STAGE/python" "$STAGE/site-packages"
+
+          echo "== 6. 写入启动器与说明 =="
           cat > "$STAGE/mimi-web" <<'LAUNCHER'
           #!/bin/sh
-          # Mimi Web 工作区启动器（Linux）
+          # Mimi Web 工作区启动器（Linux · 自包含：内置 Python、依赖与固定内核）
           set -eu
 
           SOURCE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
@@ -44,57 +119,47 @@ jobs:
           MIMI_STATE_ROOT="$MIMI_HOME/state"
           MIMI_CONFIG="$MIMI_HOME/config.json"
           DEFAULT_PORT="${MIMI_PORT:-18260}"
+          BUNDLED_PY="$SOURCE/python/bin/python3"
+          KERNEL_ARCHIVE="$SOURCE/kernel/hermes-agent.tar.gz"
 
-          find_python() {
-            if [ -n "${MIMI_PYTHON:-}" ]; then
-              printf '%s\n' "$MIMI_PYTHON"
+          if [ ! -x "$BUNDLED_PY" ]; then
+            echo "包内缺少 Python 运行时：$BUNDLED_PY" >&2
+            exit 1
+          fi
+          if [ ! -f "$KERNEL_ARCHIVE" ]; then
+            echo "包内缺少内核归档：$KERNEL_ARCHIVE" >&2
+            exit 1
+          fi
+
+          export PATH="$SOURCE/python/bin:$PATH"
+          export PYTHONPATH="$SOURCE/site-packages:$SOURCE/backend:$SOURCE/backend/core"
+
+          ensure_initialized() {
+            if [ -f "$MIMI_STATE_ROOT/mimi-setup.json" ] && [ -f "$MIMI_CONFIG" ]; then
               return 0
             fi
-            for c in python3.13 python3.12 python3.11 python3; do
-              p="$(command -v "$c" 2>/dev/null || true)"
-              [ -n "$p" ] || continue
-              if "$p" -c 'import sys; raise SystemExit(0 if (3,11) <= sys.version_info[:2] < (3,14) else 1)' 2>/dev/null; then
-                printf '%s\n' "$p"
-                return 0
-              fi
-            done
-            echo "需要 Python 3.11-3.13；可用 MIMI_PYTHON=/path/to/python3 指定。" >&2
-            return 1
+            echo "[Mimi] 首次运行：离线初始化私有状态（使用包内 Python/依赖/内核）..."
+            MIMI_KERNEL_ARCHIVE="$KERNEL_ARCHIVE" MIMI_STATE_ROOT="$MIMI_STATE_ROOT" \
+            MIMI_CONFIG="$MIMI_CONFIG" MIMI_FRONTEND_ROOT="$SOURCE/frontend" \
+              "$BUNDLED_PY" -c 'import os, sys; from pathlib import Path; from deploy.mimi_cli import mimi_harness as h; h.ARCHIVE_URL = Path(os.environ["MIMI_KERNEL_ARCHIVE"]).resolve(strict=True).as_uri(); sys.argv = ["mimi_harness", "setup", "--state-root", os.environ["MIMI_STATE_ROOT"], "--frontend-root", os.environ["MIMI_FRONTEND_ROOT"], "--config", os.environ["MIMI_CONFIG"]]; sys.exit(h.main())'
+            echo "[Mimi] 初始化完成。"
           }
-
-          ensure_runtime() {
-            if [ -x "$MIMI_HOME/runtime/bin/python3" ]; then
-              return 0
-            fi
-            PY="$(find_python)"
-            echo "[Mimi] 首次运行：在 $MIMI_HOME 创建私有运行时，需要网络下载依赖与固定内核..."
-            MIMI_SKIP_CUA_DRIVER=1 MIMI_HOME="$MIMI_HOME" "$SOURCE/mac/setup_runtime.sh" "$SOURCE" "" "$PY"
-            echo "[Mimi] 运行时准备完成。"
-          }
-
-          export PYTHONPATH="$SOURCE/backend:$SOURCE/backend/core"
 
           run_harness() {
-            PY_BIN="$MIMI_HOME/runtime/bin/python3"
-            if [ ! -x "$PY_BIN" ]; then
-              echo "[Mimi] 运行时尚未准备，请先执行: $0 setup" >&2
-              exit 1
-            fi
-            exec "$PY_BIN" -m deploy.mimi_cli.mimi_harness "$@"
+            exec "$BUNDLED_PY" -m deploy.mimi_cli.mimi_harness "$@"
           }
 
           usage() {
             cat <<'USAGE'
           用法: ./mimi-web <命令>
-            setup    仅准备私有运行时（首次需要网络）
-            start    准备运行时（如需）并启动本地 Web 工作区
+            setup    离线初始化私有状态（首次运行，无需联网）
+            start    启动本地 Web 工作区（首次会自动初始化）
             status   查看当前配置状态
             help     显示本帮助
 
           环境变量:
             MIMI_HOME   私有目录（默认 $HOME/Mimi-Web）
             MIMI_PORT   监听端口（默认 18260）
-            MIMI_PYTHON 指定 Python 3.11-3.13 解释器
           USAGE
           }
 
@@ -103,18 +168,17 @@ jobs:
 
           case "$CMD" in
             setup)
-              ensure_runtime
+              ensure_initialized
               ;;
             start)
-              ensure_runtime
+              ensure_initialized
               run_harness start --state-root "$MIMI_STATE_ROOT" --frontend-root "$SOURCE/frontend" --config "$MIMI_CONFIG" --port "$DEFAULT_PORT"
               ;;
             status)
-              PY_BIN="$MIMI_HOME/runtime/bin/python3"
-              if [ -x "$PY_BIN" ]; then
+              if [ -f "$MIMI_STATE_ROOT/mimi-setup.json" ] && [ -f "$MIMI_CONFIG" ]; then
                 run_harness status --state-root "$MIMI_STATE_ROOT" --frontend-root "$SOURCE/frontend" --config "$MIMI_CONFIG"
               else
-                echo "运行时尚未准备（$MIMI_HOME/runtime 不存在）。请先执行: $0 setup"
+                echo "尚未初始化。请先执行: $0 setup"
               fi
               ;;
             help|-h|--help)
@@ -129,17 +193,19 @@ jobs:
           LAUNCHER
           chmod +x "$STAGE/mimi-web"
           cat > "$STAGE/README-LINUX.md" <<'DOC'
-          # Mimi 秘秘 · Linux 使用说明
+          # Mimi 秘秘 · Linux 使用说明（自包含包）
 
-          本包为 Mimi v0.1.18-1811 的 Linux x64 Web 工作区源码包，需系统有 Python 3.11–3.13 与网络。
+          本包为 Mimi v0.1.18-1811 的 Linux x64 自包含 Web 工作区：
+          已内置独立 Python 3.12 运行时、全部 Python 依赖、校验过的固定 Hermes 内核归档。
+          首次初始化不需要联网，也不需要系统预装 Python。
 
-          ## 首次准备
+          ## 首次初始化
 
           ```sh
           ./mimi-web setup
           ```
 
-          会在 `$HOME/Mimi-Web` 建立私有运行时、安装依赖并下载校验固定内核。
+          只在 `$HOME/Mimi-Web` 生成私有状态；不走网络、不调用 pip。
 
           ## 启动
 
@@ -156,6 +222,7 @@ jobs:
 
           在设置页填写服务商（openai / openrouter / anthropic / deepseek / google）、模型、API 密钥和已存在的工作目录，保存后在终端按 Ctrl+C，再执行 `./mimi-web start`。
           打开 `http://127.0.0.1:18260/login`，用同一密码登录即可使用。
+          模型 API key 需要你自己准备；对话时模型服务需要联网。
 
           ## 可选：桌面壳（.deb）
 
@@ -164,6 +231,39 @@ jobs:
           tar -C "$RUNNER_TEMP" -czf "$DIST/$PKG.tar.gz" "$PKG"
           (cd "$DIST" && sha256sum "$PKG.tar.gz" > "$PKG.tar.gz.sha256")
           ls -lh "$DIST"
+
+      - name: Smoke test packaged runtime (offline)
+        run: |
+          set -euo pipefail
+          PKG="Mimi-0.1.18-1811-linux-x64-web"
+          SMOKE="$RUNNER_TEMP/smoke"
+          mkdir -p "$SMOKE"
+          tar -xzf "$RUNNER_TEMP/dist-linux-web/$PKG.tar.gz" -C "$SMOKE"
+          DIR="$SMOKE/$PKG"
+          export MIMI_HOME="$RUNNER_TEMP/smoke-home"
+          "$DIR/mimi-web" help >/dev/null
+          "$DIR/mimi-web" setup
+          test -f "$MIMI_HOME/state/mimi-setup.json"
+          test -f "$MIMI_HOME/config.json"
+          test -f "$MIMI_HOME/state/authority/local-password"
+          "$DIR/mimi-web" status
+          "$DIR/mimi-web" start > "$RUNNER_TEMP/smoke-start.log" 2>&1 &
+          PID=$!
+          for i in $(seq 1 40); do
+            if grep -q "Mimi setup: http://127.0.0.1:18260" "$RUNNER_TEMP/smoke-start.log" 2>/dev/null; then break; fi
+            if ! kill -0 "$PID" 2>/dev/null; then
+              echo "start exited early" >&2
+              cat "$RUNNER_TEMP/smoke-start.log" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/smoke-start.log"
+          grep -q "Mimi setup: http://127.0.0.1:18260" "$RUNNER_TEMP/smoke-start.log"
+          curl -fsS -o /dev/null -w "setup page HTTP %{http_code}\n" http://127.0.0.1:18260/
+          curl -fsS -o /dev/null -w "login page HTTP %{http_code}\n" http://127.0.0.1:18260/login
+          kill "$PID" 2>/dev/null || true
+          wait "$PID" 2>/dev/null || true
 
       - uses: actions/upload-artifact@v4
         with:
@@ -230,95 +330,6 @@ jobs:
           path: dist-linux-desktop/*
           if-no-files-found: error
 
-  windows-installer:
-    name: Windows x64 (.exe & .msi)
-    if: github.ref_type != 'tag'
-    runs-on: windows-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo & Tauri target
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri -> target
-
-      - name: Run desktop unit tests
-        working-directory: desktop
-        run: npm test
-
-      - name: Install Tauri CLI
-        working-directory: desktop
-        run: npm install --no-audit --no-fund
-
-      - name: Build Windows NSIS (.exe) and WiX (.msi) installers
-        working-directory: desktop
-        run: npx tauri build --bundles nsis,msi
-
-      - name: Collect Windows installers
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
-          $files = Get-ChildItem -Path "desktop/src-tauri/target/release/bundle" -Recurse -File | Where-Object { $_.Extension -in ".exe", ".msi" }
-          if (-not $files -or $files.Count -lt 2) {
-            throw "Expected both .exe and .msi installers in target/release/bundle"
-          }
-          foreach ($f in $files) {
-            Copy-Item $f.FullName -Destination "dist-win/$($f.Name)" -Force
-          }
-          Get-ChildItem dist-win
-
-      - name: Upload Windows installers artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: mimi-windows-x64-installers
-          path: dist-win/*
-          if-no-files-found: error
-
-  macos-installer:
-    name: macOS arm64 (.dmg & .zip)
-    if: github.ref_type != 'tag'
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Build macOS .dmg and .zip package
-        run: |
-          STAGE="$RUNNER_TEMP/mimi-src"
-          OUT="$RUNNER_TEMP/mimi-pkg"
-          DIST="$RUNNER_TEMP/dist-mac"
-          mkdir -p "$STAGE" "$DIST"
-          rsync -a --exclude='.git' --exclude='.local' --exclude='__pycache__' --exclude='.pytest_cache' ./ "$STAGE/"
-          python3 mac/release.py prepare \
-            --source "$STAGE" \
-            --output "$OUT" \
-            --dmg "$DIST/Mimi-0.1.18-1811-macOS-arm64.dmg" \
-            --zip "$DIST/Mimi-0.1.18-1811-macOS-arm64.zip"
-          ls -lh "$DIST"
-
-      - name: Upload macOS installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: mimi-macos-arm64-installer
-          path: ${{ runner.temp }}/dist-mac/*
-          if-no-files-found: error
-
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
@@ -364,10 +375,6 @@ jobs:
           REQUIRED=(
             "Mimi-0.1.18-1811-linux-x64-web.tar.gz"
             "Mimi-1.8.0-linux-x64-desktop.deb"
-            "Mimi-0.1.18-1811-macOS-arm64.dmg"
-            "Mimi-0.1.18-1811-macOS-arm64.zip"
-            "Mimi_1.8.0_x64-setup.exe"
-            "Mimi_1.8.0_x64_en-US.msi"
           )
           for name in "${REQUIRED[@]}"; do
             found="$(find release-assets -type f -name "$name" | head -n1)"
@@ -394,6 +401,6 @@ jobs:
             gh release create "$TAG" "${ASSETS[@]}" release-assets/SHA256SUMS.txt \
               --repo "$GH_REPO" \
               --title "Mimi $TAG" \
-              --notes "由 GitHub Actions 从 v0.1.18-1811 源码构建：Linux Web 工作区（tar.gz）、Linux 桌面端（deb）、Windows x64 安装包、macOS arm64 安装包。" \
+              --notes "由 GitHub Actions 从 v0.1.18-1811 源码构建的 Linux 包：自包含 Web 工作区（内置 Python 3.12 运行时、全部依赖与固定内核，首次初始化离线）与 Linux 桌面壳 .deb。" \
               --latest
           fi
