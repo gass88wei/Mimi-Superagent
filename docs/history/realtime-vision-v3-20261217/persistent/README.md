@@ -38,3 +38,5 @@ PYTHONPATH=backend:. python3 -m tools.realtime.pipeline_probe --runs 3 --paired-
 独立编译 DualTargetTests 后可传入第二个参数作为 CSV 输出路径。回退本次记录与 0a5ddab 可恢复 8582eae 的逐次决策路径。
 
 [新增真实 60 秒验证，独立于本页离线检查](dual60-live.md)
+
+[同一双峰靶与 Skydive 的 60 秒实机对比](dual60-comparison.md)
