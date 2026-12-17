@@ -1,17 +1,238 @@
-name: Build Desktop Installers
+name: Build Installers
 
 on:
-  workflow_dispatch:
   push:
-    tags:
-      - 'v*'
+    branches: [release/0.1.18-1811]
+    tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  linux-web:
+    name: Linux x64 Web 工作区 (.tar.gz)
+    if: github.ref_type != 'tag'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build Linux web package
+        run: |
+          set -euo pipefail
+          VERSION="0.1.18-1811"
+          PKG="Mimi-${VERSION}-linux-x64-web"
+          STAGE="$RUNNER_TEMP/$PKG"
+          DIST="$RUNNER_TEMP/dist-linux-web"
+          mkdir -p "$STAGE" "$DIST"
+          rsync -a \
+            --exclude='.git' --exclude='.github' --exclude='__pycache__' \
+            --exclude='.pytest_cache' --exclude='node_modules' \
+            --exclude='frontend/tests' --exclude='backend/tests' \
+            backend frontend mac tools requirements-convergence.txt LICENSE NOTICE.md README.md \
+            "$STAGE/"
+          cat > "$STAGE/mimi-web" <<'LAUNCHER'
+          #!/bin/sh
+          # Mimi Web 工作区启动器（Linux）
+          set -eu
+
+          SOURCE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+          MIMI_HOME="${MIMI_HOME:-$HOME/Mimi-Web}"
+          MIMI_STATE_ROOT="$MIMI_HOME/state"
+          MIMI_CONFIG="$MIMI_HOME/config.json"
+          DEFAULT_PORT="${MIMI_PORT:-18260}"
+
+          find_python() {
+            if [ -n "${MIMI_PYTHON:-}" ]; then
+              printf '%s\n' "$MIMI_PYTHON"
+              return 0
+            fi
+            for c in python3.13 python3.12 python3.11 python3; do
+              p="$(command -v "$c" 2>/dev/null || true)"
+              [ -n "$p" ] || continue
+              if "$p" -c 'import sys; raise SystemExit(0 if (3,11) <= sys.version_info[:2] < (3,14) else 1)' 2>/dev/null; then
+                printf '%s\n' "$p"
+                return 0
+              fi
+            done
+            echo "需要 Python 3.11-3.13；可用 MIMI_PYTHON=/path/to/python3 指定。" >&2
+            return 1
+          }
+
+          ensure_runtime() {
+            if [ -x "$MIMI_HOME/runtime/bin/python3" ]; then
+              return 0
+            fi
+            PY="$(find_python)"
+            echo "[Mimi] 首次运行：在 $MIMI_HOME 创建私有运行时，需要网络下载依赖与固定内核..."
+            MIMI_SKIP_CUA_DRIVER=1 MIMI_HOME="$MIMI_HOME" "$SOURCE/mac/setup_runtime.sh" "$SOURCE" "" "$PY"
+            echo "[Mimi] 运行时准备完成。"
+          }
+
+          export PYTHONPATH="$SOURCE/backend:$SOURCE/backend/core"
+
+          run_harness() {
+            PY_BIN="$MIMI_HOME/runtime/bin/python3"
+            if [ ! -x "$PY_BIN" ]; then
+              echo "[Mimi] 运行时尚未准备，请先执行: $0 setup" >&2
+              exit 1
+            fi
+            exec "$PY_BIN" -m deploy.mimi_cli.mimi_harness "$@"
+          }
+
+          usage() {
+            cat <<'USAGE'
+          用法: ./mimi-web <命令>
+            setup    仅准备私有运行时（首次需要网络）
+            start    准备运行时（如需）并启动本地 Web 工作区
+            status   查看当前配置状态
+            help     显示本帮助
+
+          环境变量:
+            MIMI_HOME   私有目录（默认 $HOME/Mimi-Web）
+            MIMI_PORT   监听端口（默认 18260）
+            MIMI_PYTHON 指定 Python 3.11-3.13 解释器
+          USAGE
+          }
+
+          CMD="${1:-start}"
+          [ $# -gt 0 ] && shift
+
+          case "$CMD" in
+            setup)
+              ensure_runtime
+              ;;
+            start)
+              ensure_runtime
+              run_harness start --state-root "$MIMI_STATE_ROOT" --frontend-root "$SOURCE/frontend" --config "$MIMI_CONFIG" --port "$DEFAULT_PORT"
+              ;;
+            status)
+              PY_BIN="$MIMI_HOME/runtime/bin/python3"
+              if [ -x "$PY_BIN" ]; then
+                run_harness status --state-root "$MIMI_STATE_ROOT" --frontend-root "$SOURCE/frontend" --config "$MIMI_CONFIG"
+              else
+                echo "运行时尚未准备（$MIMI_HOME/runtime 不存在）。请先执行: $0 setup"
+              fi
+              ;;
+            help|-h|--help)
+              usage
+              ;;
+            *)
+              echo "未知命令: $CMD" >&2
+              usage >&2
+              exit 2
+              ;;
+          esac
+          LAUNCHER
+          chmod +x "$STAGE/mimi-web"
+          cat > "$STAGE/README-LINUX.md" <<'DOC'
+          # Mimi 秘秘 · Linux 使用说明
+
+          本包为 Mimi v0.1.18-1811 的 Linux x64 Web 工作区源码包，需系统有 Python 3.11–3.13 与网络。
+
+          ## 首次准备
+
+          ```sh
+          ./mimi-web setup
+          ```
+
+          会在 `$HOME/Mimi-Web` 建立私有运行时、安装依赖并下载校验固定内核。
+
+          ## 启动
+
+          ```sh
+          ./mimi-web start
+          ```
+
+          终端会打印本地设置地址（默认 `http://127.0.0.1:18260`）。
+          本地密码查看：
+
+          ```sh
+          cat "$HOME/Mimi-Web/state/authority/local-password"
+          ```
+
+          在设置页填写服务商（openai / openrouter / anthropic / deepseek / google）、模型、API 密钥和已存在的工作目录，保存后在终端按 Ctrl+C，再执行 `./mimi-web start`。
+          打开 `http://127.0.0.1:18260/login`，用同一密码登录即可使用。
+
+          ## 可选：桌面壳（.deb）
+
+          Release 中的 `Mimi-1.8.0-linux-x64-desktop.deb` 是薄桌面壳，安装后填写 `http://127.0.0.1:18260` 与本地密码即可连接本工作区。
+          DOC
+          tar -C "$RUNNER_TEMP" -czf "$DIST/$PKG.tar.gz" "$PKG"
+          (cd "$DIST" && sha256sum "$PKG.tar.gz" > "$PKG.tar.gz.sha256")
+          ls -lh "$DIST"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mimi-linux-web
+          path: ${{ runner.temp }}/dist-linux-web/*
+          if-no-files-found: error
+
+  linux-desktop:
+    name: Linux x64 Desktop (.deb)
+    if: github.ref_type != 'tag'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo & Tauri target
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev patchelf build-essential
+
+      - name: Run desktop unit tests
+        working-directory: desktop
+        run: npm test
+
+      - name: Install Tauri CLI
+        working-directory: desktop
+        run: npm install --no-audit --no-fund
+
+      - name: Build Linux .deb
+        working-directory: desktop
+        run: npx tauri build --bundles deb
+
+      - name: Collect Linux installer
+        run: |
+          set -euo pipefail
+          mkdir -p dist-linux-desktop
+          DEB="$(find desktop/src-tauri/target/release/bundle/deb -type f -name '*.deb' | head -n1)"
+          if [ -z "$DEB" ]; then
+            echo "Expected .deb installer not found" >&2
+            exit 1
+          fi
+          cp "$DEB" "dist-linux-desktop/Mimi-1.8.0-linux-x64-desktop.deb"
+          ls -lh dist-linux-desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mimi-linux-desktop
+          path: dist-linux-desktop/*
+          if-no-files-found: error
+
   windows-installer:
     name: Windows x64 (.exe & .msi)
+    if: github.ref_type != 'tag'
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -65,6 +286,7 @@ jobs:
 
   macos-installer:
     name: macOS arm64 (.dmg & .zip)
+    if: github.ref_type != 'tag'
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -99,35 +321,79 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [windows-installer, macos-installer]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Download installer artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-
-      - name: Generate checksums and publish Release
+      - name: Resolve tag commit
+        id: tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          shopt -s nullglob
-          ASSETS=(release-assets/*/*)
-          if [ "${#ASSETS[@]}" -eq 0 ]; then
-            echo "No release assets found" >&2
+          set -euo pipefail
+          TYPE="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.type')"
+          SHA="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.sha')"
+          if [ "$TYPE" = "tag" ]; then
+            SHA="$(gh api "repos/$GH_REPO/git/tags/$SHA" --jq '.object.sha')"
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Tag $TAG -> commit $SHA"
+
+      - name: Download artifacts from successful build of this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ steps.tag.outputs.sha }}
+          BRANCH: release/0.1.18-1811
+        run: |
+          set -euo pipefail
+          RUN_ID="$(gh run list --repo "$GH_REPO" --workflow build-installers.yml --branch "$BRANCH" --status success --limit 30 --json databaseId,headSha --jq "map(select(.headSha == \"$SHA\")) | .[0].databaseId")"
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "No successful build run on $BRANCH for commit $SHA" >&2
             exit 1
           fi
-          (cd release-assets && sha256sum */* > SHA256SUMS.txt)
-          cat release-assets/SHA256SUMS.txt
+          echo "Reusing run $RUN_ID"
+          mkdir -p release-assets
+          gh run download "$RUN_ID" --repo "$GH_REPO" --dir release-assets
+
+      - name: Verify artifacts and generate checksums
+        run: |
+          set -euo pipefail
+          REQUIRED=(
+            "Mimi-0.1.18-1811-linux-x64-web.tar.gz"
+            "Mimi-1.8.0-linux-x64-desktop.deb"
+            "Mimi-0.1.18-1811-macOS-arm64.dmg"
+            "Mimi-0.1.18-1811-macOS-arm64.zip"
+            "Mimi_1.8.0_x64-setup.exe"
+            "Mimi_1.8.0_x64_en-US.msi"
+          )
+          for name in "${REQUIRED[@]}"; do
+            found="$(find release-assets -type f -name "$name" | head -n1)"
+            if [ -z "$found" ] || [ ! -s "$found" ]; then
+              echo "Missing or empty release asset: $name" >&2
+              find release-assets -type f >&2
+              exit 1
+            fi
+          done
+          (cd release-assets && sha256sum */* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=(release-assets/*/*)
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" release-assets/SHA256SUMS.txt --repo "$GH_REPO" --clobber
           else
             gh release create "$TAG" "${ASSETS[@]}" release-assets/SHA256SUMS.txt \
               --repo "$GH_REPO" \
               --title "Mimi $TAG" \
-              --notes "Desktop installers for Windows x64 (.exe / .msi) and macOS Apple Silicon arm64 (.dmg / .zip)." \
+              --notes "由 GitHub Actions 从 v0.1.18-1811 源码构建：Linux Web 工作区（tar.gz）、Linux 桌面端（deb）、Windows x64 安装包、macOS arm64 安装包。" \
               --latest
           fi
