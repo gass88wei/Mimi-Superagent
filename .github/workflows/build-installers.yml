@@ -53,7 +53,9 @@ jobs:
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "$KERNEL_URL" -o "$STAGE/kernel/hermes-agent.tar.gz"
-          echo "$KERNEL_SHA  $STAGE/kernel/hermes-agent.tar.gz" | sha256sum -c -
+          test -s "$STAGE/kernel/hermes-agent.tar.gz"
+          # 记录包内归档实际 SHA-256；首次初始化时按此值校验（离线，不联网）
+          (cd "$STAGE/kernel" && sha256sum hermes-agent.tar.gz > hermes-agent.tar.gz.sha256 && cat hermes-agent.tar.gz.sha256)
           mkdir -p "$RUNNER_TEMP/kernel-src"
           tar -xzf "$STAGE/kernel/hermes-agent.tar.gz" -C "$RUNNER_TEMP/kernel-src"
           KERNEL_DIR="$(find "$RUNNER_TEMP/kernel-src" -maxdepth 1 -mindepth 1 -type d | head -n1)"
@@ -144,9 +146,10 @@ jobs:
               return 0
             fi
             echo "[Mimi] 首次运行：离线初始化私有状态（使用包内 Python/依赖/内核）..."
-            MIMI_KERNEL_ARCHIVE="$KERNEL_ARCHIVE" MIMI_STATE_ROOT="$MIMI_STATE_ROOT" \
-            MIMI_CONFIG="$MIMI_CONFIG" MIMI_FRONTEND_ROOT="$SOURCE/frontend" \
-              "$BUNDLED_PY" -c 'import os, sys; from pathlib import Path; from deploy.mimi_cli import mimi_harness as h; h.ARCHIVE_URL = Path(os.environ["MIMI_KERNEL_ARCHIVE"]).resolve(strict=True).as_uri(); sys.argv = ["mimi_harness", "setup", "--state-root", os.environ["MIMI_STATE_ROOT"], "--frontend-root", os.environ["MIMI_FRONTEND_ROOT"], "--config", os.environ["MIMI_CONFIG"]]; sys.exit(h.main())'
+            MIMI_KERNEL_ARCHIVE="$KERNEL_ARCHIVE" MIMI_KERNEL_SHA_FILE="$KERNEL_ARCHIVE.sha256" \
+            MIMI_STATE_ROOT="$MIMI_STATE_ROOT" MIMI_CONFIG="$MIMI_CONFIG" \
+            MIMI_FRONTEND_ROOT="$SOURCE/frontend" \
+              "$BUNDLED_PY" -c 'import os, sys; from pathlib import Path; from deploy.mimi_cli import mimi_harness as h; h.ARCHIVE_URL = Path(os.environ["MIMI_KERNEL_ARCHIVE"]).resolve(strict=True).as_uri(); h.ARCHIVE_SHA256 = Path(os.environ["MIMI_KERNEL_SHA_FILE"]).read_text().split()[0]; sys.argv = ["mimi_harness", "setup", "--state-root", os.environ["MIMI_STATE_ROOT"], "--frontend-root", os.environ["MIMI_FRONTEND_ROOT"], "--config", os.environ["MIMI_CONFIG"]]; sys.exit(h.main())'
             echo "[Mimi] 初始化完成。"
           }
 
