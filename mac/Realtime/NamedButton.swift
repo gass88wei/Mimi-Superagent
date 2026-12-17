@@ -2,12 +2,13 @@
     import AppKit
     import ApplicationServices
 
-    /// Opt-in accessibility adapter for a single bound window. The title comes
-    /// from the user's controls, not from a model-supplied screen coordinate.
+    /// Exact-title binding within the selected window, rechecked before input.
     @available(macOS 14, *)
     struct RTNamedButton: Sendable {
         let pid: Int32
         let title: String
+        var buttonsOnly = true
+        private var identifier: String { buttonsOnly ? "named_button" : "named_control" }
 
         private func attr(_ e: AXUIElement, _ key: String) -> CFTypeRef? {
             var value: CFTypeRef?
@@ -30,7 +31,9 @@
         }
 
         private func matches(_ element: AXUIElement) -> Bool {
-            guard attr(element, kAXRoleAttribute) as? String == kAXButtonRole,
+            let roles = buttonsOnly ? [kAXButtonRole] :
+                [kAXButtonRole,kAXCheckBoxRole,kAXRadioButtonRole,"AXLink",kAXTextFieldRole]
+            guard let role = attr(element, kAXRoleAttribute) as? String, roles.contains(role),
                 attr(element, kAXEnabledAttribute) as? Bool == true
             else { return false }
             let label = (attr(element, kAXTitleAttribute) as? String) ?? ""
@@ -81,8 +84,8 @@
 
         var adapter: RTVisualAdapter {
             RTVisualAdapter(
-                id: "named_button",
-                description: "the unique enabled button named \(title) in the selected window",
+                id: identifier,
+                description: "the unique enabled control named \(title) in the selected window",
                 validate: { frame, command in validate(frame, command) }
             ) { frame, _, _ in
                 guard let box = unique(frame) else { return nil }
@@ -95,7 +98,7 @@
                 let x = Int(bounds.midX)
                 let y = Int(bounds.midY)
                 return RTVisualTarget(
-                    id: "named_button", bounds: bounds, signature: Data(title.utf8),
+                    id: identifier, bounds: bounds, signature: Data(title.utf8),
                     actionKey: Data(title.utf8)
                 ) { _ in RTCommand(op: "click", x: x, y: y) }
             }

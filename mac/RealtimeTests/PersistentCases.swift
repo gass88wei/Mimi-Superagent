@@ -4,6 +4,65 @@ import QuartzCore
 @available(macOS 14, *)
 extension RuntimeTests {
     static func persistentCases() async throws {
+        do {
+            let surface = RTSurface()
+            let model = RTModel()
+            model.high = true
+            var labels = [String]()
+            let runtime = RTRuntime(surface:surface, model:model, goal:"Open and apply", bind:{ title in
+                labels.append(title)
+                return RTVisualAdapter(id:title,description:title) { sample,_,_ in
+                    let x = sample.scene
+                    return RTVisualTarget(id:title,bounds:CGRect(x:x,y:0,width:5,height:5),
+                        signature:Data([UInt8(x)]),actionKey:Data(title.utf8)) { _ in
+                        RTCommand(op:"click",x:x,y:1)
+                    }
+                }
+            },emit:{ _ in },confirm:{ _,_ in true })
+            try await runtime.start()
+            surface.frame(RTFrame(seq:1,scene:1))
+            await until { model.calls == [1] }
+            model.emit([RTCommand(op:"target_plan",text:"Open",callID:"p",dispatch:"doubleClick"),
+                        RTCommand(op:"target_plan",text:"Apply",callID:"p",dispatch:"click"),
+                        RTCommand(op:"target_plan",text:"Close",callID:"p",dispatch:"verify")],request:1)
+            await until { surface.posts == [1] }
+            let down = CACurrentMediaTime()
+            surface.frame(RTFrame(seq:2,scene:2))
+            await until { runtime.context.vision.current?.seq == 2 }
+            surface.callbacks[0](true,down)
+            await until { surface.posts == [1,2] }
+            precondition(model.calls == [1] && surface.native == ["doubleClick","click"])
+            model.finish(request:1)
+            surface.callbacks[1](true,CACurrentMediaTime())
+            await until { runtime.context.actions.outstanding.isEmpty }
+            surface.frame(RTFrame(seq:3,scene:3))
+            await until { model.calls == [1,3] }
+            precondition(labels == ["Open","Apply","Close"] && surface.posts.count == 2)
+            precondition(model.observations[2]?.contains("delivery=delivered") == true)
+            precondition(runtime.context.history[2]?.dependency == 1 && !runtime.context.completed)
+            model.emit([RTCommand(op:"done")],request:2)
+            model.finish(request:2)
+            await until { runtime.context.completed }
+            print("Dynamic plan, both feedback orders, no-click verification and completion PASS")
+        }
+        do {
+            let surface = RTSurface()
+            let model = RTModel()
+            model.high = true
+            let runtime = RTRuntime(surface:surface, model:model, goal:"Find a control", bind:{ title in
+                RTVisualAdapter(id:title,description:title) { _,_,_ in nil }
+            },emit:{ _ in },confirm:{ _,_ in true })
+            try await runtime.start()
+            surface.frame(RTFrame(seq:1,scene:1))
+            await until { model.calls == [1] }
+            model.emit([RTCommand(op:"target_plan",text:"Absent",callID:"p",dispatch:"click")],request:1)
+            await until { runtime.context.vision.registry.unavailable != nil }
+            model.finish(request:1)
+            await until { model.calls == [1,1] }
+            precondition(surface.posts.isEmpty && runtime.context.plan == nil)
+            runtime.stop("manual")
+            precondition(!runtime.context.completed)
+        }
         let adapter = RTVisualAdapter(id: "fixture", description: "recurring visual target") {
             sample, previous, rect in
             precondition(!Thread.isMainThread)

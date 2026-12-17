@@ -14,6 +14,7 @@ struct RTVisualTarget: Sendable {
 
 @available(macOS 14, *)
 struct RTVisualAdapter: Sendable {
+    let token = UUID()
     let id: String
     let description: String
     var validate: @MainActor @Sendable (RTFrame, RTCommand) -> Bool = { _, _ in true }
@@ -64,6 +65,16 @@ final class RTLatestWork<Job: Sendable, Output: Sendable> {
 struct RTTaskStamp: Sendable, Equatable {
     let id: UUID
     let revision, geometry: Int
+}
+
+@available(macOS 14, *)
+struct RTTaskPlan {
+    let stamp: RTTaskStamp
+    let request: Int
+    let steps: [RTCommand]
+    var index = 0
+    var posted: Int?
+    var step: RTCommand { steps[index] }
 }
 
 @available(macOS 14, *)
@@ -155,7 +166,7 @@ struct RTEncodingPort {
     let registry = TargetRegistry()
     let tracking = RTLatestWork<RTTrackingJob, (CGRect?, RTVisualTarget?)>()
     let spatial = RTLatestWork<RTSpatialJob, RTCommand?>()
-    let adapter: RTVisualAdapter?
+    var adapter: RTVisualAdapter?
     let encoding: RTEncodingPort
     private(set) var current: RTFrame?
     private(set) var previous: RTFrame?
@@ -200,6 +211,7 @@ struct RTActionRecord {
     let operation: String
     let x, y: Int
     let dependency: Int?
+    var step: Int?
     var delivery = Delivery.posted
     var down: Double?
     var changedAt: Int?
@@ -225,7 +237,27 @@ struct RTActionRecord {
     var ready: Bool
     var started = false
     var cancelled = false
+    var bind: ((String) -> RTVisualAdapter?)?
+    var plan: RTTaskPlan?
+    var completed = false
     var semantic: SemanticIntent?
+    func clearPlan() {
+        if plan != nil {
+            vision.adapter = nil
+            vision.tracking.discardPending()
+            vision.spatial.discardPending()
+            vision.registry.reset()
+            lastTrigger = nil
+        }
+        plan = nil
+        semantic = nil
+    }
+    var ledger: String? {
+        let local = history.values.filter { $0.target != nil }.sorted { $0.id < $1.id }
+        guard !local.isEmpty else { return nil }
+        let rows = local.map { "#\($0.id) request=\($0.request) revision=\($0.revision) step=\($0.step.map(String.init) ?? "-") operation=\($0.operation) delivery=\($0.delivery) effect=\($0.effect)" }
+        return "Execution ledger. Changed pixels alone do not prove success. Never replay delivered actions automatically. " + rows.joined(separator:" | ")
+    }
     var decisions = [(Int, Int, String)]()
     var history = [Int: RTActionRecord]()
     var lastClick: (id: Int, command: RTCommand)?

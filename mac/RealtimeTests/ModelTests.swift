@@ -379,6 +379,17 @@ extension ModelTests {
             defer { other.cancel() }
             let newRequest = try other.makeRequest(goal:"separate", width:8,height:4, base64:"AQ==")
             let newBody = try JSONSerialization.jsonObject(with:newRequest.httpBody!) as! [String:Any]
+            precondition((newBody["tools"] as! [[String:Any]]).contains { $0["name"] as? String == "target_plan" })
+            let plans = RTResponseItems()
+            let args = #"{"steps":[{"title":"Next","operation":"click"},{"title":"Finish","operation":"verify"}]}"#
+            let call = ["type":"function_call","name":"target_plan","call_id":"p","arguments":args]
+            let item: [String:Any] = ["output_index":0,"item":call]
+            plans.plansEnabled = true
+            try plans.receive(item)
+            _ = try plans.finish(["status":"completed","output":[call]])
+            precondition(plans.commands.map(\.text) == ["Next","Finish"])
+            precondition((try? RTResponseItems().receive(item)) == nil)
+            precondition((try? RTToolStream.plan(id:"p",arguments:args.replacingOccurrences(of:"click",with:"verify"))) == nil)
             precondition((newBody["input"] as! [[String:Any]]).count == 1)
         }
         var empty = RTActionStream(width:8, height:4, wire:try RTWire(["MIMI_RT_API":"responses"]))

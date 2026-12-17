@@ -43,7 +43,10 @@ struct RTSessionExpiry {
                             model: RTModel(key: key, environment: environment, toolsEnabled: toolsEnabled,
                                            desktop: displayID != nil, workspace: !workspace.isEmpty, effort: effort,
                                            tracking:adapter.map { ($0.id,$0.description) }, encoder:encoder),
-                            goal:goal, adapter:adapter, encoding:RTEncodingPort(offer:encoder.offer,cancel:encoder.cancel),
+                            goal:goal, adapter:adapter,
+                            bind: displayID == nil && adapter == nil ? { title in
+                                RTNamedButton(pid:pid,title:title,buttonsOnly:false).adapter
+                            } : nil, encoding:RTEncodingPort(offer:encoder.offer,cancel:encoder.cancel),
                             deadline:deadline, emit: { event in
             observer?.ingest(event)
             if event["kind"] as? String == "stopped" { observer?.stop() }

@@ -298,7 +298,7 @@ import QuartzCore
         guard !stopped else { return }
         self.ready = ready
         queue.revokeLocal()
-        task.semantic = nil
+        task.clearPlan()
         task.vision.registry.solution = nil
         task.vision.registry.solving = nil
         task.vision.registry.unavailable = nil
@@ -365,7 +365,7 @@ import QuartzCore
     func stop() {
         invalidate()
         queue.revokeLocal()
-        task.semantic = nil
+        task.clearPlan()
         parked = nil
         retireFeedback(all: true)
         for item in queue.outstanding.values {
@@ -420,9 +420,10 @@ import QuartzCore
         guard owns(turn) else { return }
         let (stream, sink) = AsyncThrowingStream<[RTCommand], Error>.makeStream()
         let prompt = goal
+        let context = [note, task.ledger].compactMap { $0 }.joined(separator:" ")
         let producer = Task { [model] in
             try await model.flow(
-                goal: prompt, frame: sample, requestID: id, observation: note, sink: sink)
+                goal: prompt, frame: sample, requestID: id, observation: context.isEmpty ? nil : context, sink: sink)
         }
         turn.request.producer = producer
         turn.request.consumer = Task { [weak self, weak turn] in
@@ -480,7 +481,8 @@ import QuartzCore
             fail(turn, "invalid_stream")
             return
         }
-        if task.vision.adapter != nil && (!turn.queue.isEmpty || commands.count != 1) {
+        if (commands.contains { $0.op == "target_plan" } || turn.queue.first?.op == "target_plan") &&
+            (!turn.queue.isEmpty || !commands.allSatisfy { $0.op == "target_plan" }) {
             fail(turn, "invalid_stream")
             return
         }
@@ -514,7 +516,7 @@ import QuartzCore
     }
 
     private func tracked(_ work: RTTrackingJob, _ output: (CGRect?, RTVisualTarget?)) {
-        guard !self.stopped, work.stamp == self.task.stamp,
+        guard !self.stopped, work.stamp == self.task.stamp, work.adapter.token == task.vision.adapter?.token,
             let latest = self.frame, latest.sameGeometry(as: work.sample)
         else { return }
         // Accept ordered progress even under a busy stream. A queued job
@@ -549,6 +551,7 @@ import QuartzCore
     }
 
     private func targetLost(_ sample: RTFrame) {
+        if task.plan?.posted != nil || (task.plan != nil && sample.seq != frame?.seq) { return }
         let registry = task.vision.registry
         guard registry.unavailable != registry.epoch else { return }
         registry.unavailable = registry.epoch
@@ -557,11 +560,15 @@ import QuartzCore
             "target_unavailable", task.semantic?.request ?? task.requestID,
             revision, sample.seq, ["target_epoch": registry.epoch])
         guard let intent = task.semantic else { return }
+        if task.plan != nil {
+            reassess("Current control missing, ambiguous or invalid. Re-evaluate before continuing.")
+            return
+        }
         if intent.trigger == "appearance" && registry.target == nil {
             task.lastTrigger = nil
             return
         }
-        task.semantic = nil
+        task.clearPlan()
         task.lastTrigger = nil
         // Cancel only an unfinished semantic producer. Previously posted
         // physical effects remain in the task ledger.
@@ -578,7 +585,7 @@ import QuartzCore
         task.vision.spatial.discardPending()
         task.lastClick = nil
         task.lastTrigger = nil
-        task.semantic = nil
+        task.clearPlan()
         queue.unverifiedClicks.removeAll()
         invalidate()
         parked = nil
@@ -632,7 +639,9 @@ import QuartzCore
             self.kick()
             return
         }
-        registry.solution = RTPlannedAction(job: work, command: command)
+        let op = task.semantic?.operation ?? "click"
+        let action = RTCommand(op:op, x:command.x, y:command.y)
+        registry.solution = RTPlannedAction(job: work, command: action)
         self.prepareSpatial()
         self.event(
             "spatial_ready", self.task.semantic?.request ?? self.task.requestID,
@@ -640,62 +649,107 @@ import QuartzCore
         self.kick()
     }
 
-    // follow_target is a semantic registration. Its response can finish and
-    // release its source image while the task keeps the intent alive.
-    private func advanceSemantic(_ sample: RTFrame, adapter: RTVisualAdapter) {
-        guard let batch = queue.owner else {
-            if let policy = task.semantic {
-                drive(policy)
-            } else if parked.map({ sample.changed(from: $0) }) ?? true {
-                let note = decisionNote
-                decisionNote = nil
-                launch(sample, note: note)
+    // Registration is an item in the ordinary stream. The task owns remaining
+    // steps even after the producer and its source buffer have been released.
+    private func registerPlan(_ batch: Batch, on sample: RTFrame) {
+        guard let first = batch.queue.first, batch.revision == revision else { return }
+        if task.semantic == nil && task.plan == nil {
+            // A promoted plan now tracks live objects, not its request pixels.
+            batch.promoted = false
+            watch(nil)
+            if first.op == "follow_target" {
+                guard first.text == task.vision.adapter?.id, batch.queue.count == 1,
+                      let trigger = first.dispatch, ["appearance","replacement"].contains(trigger)
+                else { end("invalid_decision"); return }
+                task.semantic = SemanticIntent(stamp:task.stamp, request:batch.id, targetID:first.text,
+                    callID:first.callID, operation:"click", trigger:trigger)
+                task.decisions.append((batch.id,revision,first.op))
+            } else {
+                guard task.bind != nil, batch.queue.allSatisfy({ $0.callID == first.callID &&
+                    ["click","doubleClick","rightClick","verify"].contains($0.dispatch ?? "") })
+                else { end("invalid_decision"); return }
+                task.plan = RTTaskPlan(stamp:task.stamp, request:batch.id, steps:batch.queue)
             }
-            return
+            log("semantic_registered", batch, ["steps":batch.queue.count,
+                "target_id":task.semantic?.targetID ?? "dynamic", "trigger":task.semantic?.trigger ?? "once",
+                "target_epoch":task.vision.registry.epoch])
         }
-        guard final, batch.revision == revision else { return }
-        if let c = batch.queue.first, c.op == "follow_target" {
-            guard c.text == adapter.id, batch.queue.count == 1,
-                let trigger = c.dispatch, ["replacement", "appearance"].contains(trigger)
-            else {
-                end("invalid_decision")
-                return
+        guard !stopped, queue.owner === batch else { return }
+        if let result = batch.request.result {
+            guard reconcile(batch,result) else { return }
+            queue.owner = nil
+            batch.cancel()
+        }
+        progress(on:sample)
+    }
+
+    private func reassess(_ note: String) {
+        // Do not submit a follow-up with an uncommitted function call.
+        guard queue.owner == nil else { return }
+        queue.revokeLocal()
+        task.clearPlan()
+        decisionNote = note
+        parked = nil
+        kick()
+    }
+
+    private func progress(on sample: RTFrame) {
+        guard final, queue.outstanding.isEmpty else { return }
+        if var plan = task.plan {
+            guard plan.stamp == task.stamp else { return }
+            if let id = plan.posted {
+                guard let record = task.history[id], record.delivery == .delivered,
+                      let down = record.down, sample.shown > down, sample.seq > record.seq else { return }
+                guard record.changedAt != nil else {
+                    reassess("Step #"+String(id)+" delivered without confirmed change. Check before continuing.")
+                    return
+                }
+                if plan.index + 1 == plan.steps.count {
+                    reassess("Plan exhausted. Verify the goal on the latest screen before done.")
+                    return
+                }
+                plan.index += 1
+                plan.posted = nil
+                task.plan = plan
+                task.semantic = nil
             }
             if task.semantic == nil {
-                let policy = SemanticIntent(
-                    stamp: task.stamp, request: batch.id, targetID: c.text,
-                    callID: c.callID, operation: "click", trigger: trigger)
-                task.semantic = policy
-                task.decisions.append((batch.id, revision, c.op))
-                log(
-                    "semantic_registered", batch,
-                    [
-                        "target_id": c.text, "trigger": trigger,
-                        "target_epoch": task.vision.registry.epoch,
-                    ])
-            }
-            guard !stopped, queue.owner === batch else { return }
-            if let result = batch.request.result {
-                guard reconcile(batch, result) else { return }
-                queue.owner = nil
-                batch.cancel()
-            }
-            if let policy = task.semantic { drive(policy) }
-        } else if let result = batch.request.result {
-            guard batch.queue.allSatisfy({ $0.op == "done" || $0.op == "stop" }),
-                reconcile(batch, result)
-            else {
-                if !stopped { end("invalid_decision") }
+                guard let adapter = task.bind?(plan.step.text), let op = plan.step.dispatch else {
+                    reassess("Cannot bind the next target. Re-evaluate the current interface.")
+                    return
+                }
+                queue.revokeLocal()
+                task.vision.registry.reset()
+                task.vision.tracking.discardPending()
+                task.vision.spatial.discardPending()
+                task.lastTrigger = nil
+                task.vision.adapter = adapter
+                task.semantic = SemanticIntent(stamp:plan.stamp, request:plan.request,
+                    targetID:adapter.id, callID:plan.step.callID, operation:op, trigger:"once")
+                event("step_bound",plan.request,revision,sample.seq,["step":plan.index,"op":op])
+                track(sample)
                 return
             }
-            if batch.queue.first?.op == "done" { end("done") } else { park(batch, on: batch.source) }
+            if task.vision.registry.unavailable == task.vision.registry.epoch {
+                reassess("Current control missing, ambiguous or invalid. Re-evaluate before continuing.")
+                return
+            }
+            if plan.step.dispatch == "verify" {
+                guard let solution = task.vision.registry.solution,
+                      solution.job.sample.seq == sample.seq, current(sample) else { return }
+                let matched = task.vision.adapter?.validate(sample,solution.command) == true
+                reassess(matched ? "Final named control is present. Verify task completion." :
+                    "Final condition unverified. Inspect the latest screen.")
+                return
+            }
         }
+        if let policy = task.semantic { drive(policy) }
     }
 
     private func eligible(_ plan: RTPlannedAction, _ policy: SemanticIntent) -> Bool {
         let registry = task.vision.registry
         guard !stopped, final, ready, task.stamp == policy.stamp, task.stamp == plan.job.stamp,
-            task.semantic?.request == policy.request, plan.job.target.id == policy.targetID,
+            task.plan?.posted == nil, task.semantic?.request == policy.request, plan.job.target.id == policy.targetID,
             plan.command.op == policy.operation, plan.job.epoch == registry.epoch,
             registry.target?.id == policy.targetID, registry.unavailable != registry.epoch,
             queue.outstanding.isEmpty, plan.job.dependency == task.lastClick?.id,
@@ -784,10 +838,6 @@ import QuartzCore
             end("deadline")
             return
         }
-        if let adapter = task.vision.adapter {
-            advanceSemantic(frame, adapter: adapter)
-            return
-        }
         if let old = queue.historyOnly, queue.closing == nil, queue.outstanding.isEmpty,
             let result = old.request.result
         {
@@ -795,9 +845,10 @@ import QuartzCore
             queue.historyOnly = nil
         }
         guard let turn = queue.owner else {
+            if task.semantic != nil || task.plan != nil { progress(on:frame); return }
             if let parked, !frame.changed(from: parked) { return }
-            let note =
-                queue.outstanding.isEmpty ? nil : "Earlier input is still unconfirmed. Do not replay it."
+            let note = decisionNote ?? (queue.outstanding.isEmpty ? nil : "Earlier input is still unconfirmed. Do not replay it.")
+            decisionNote = nil
             launch(frame, note: note)
             return
         }
@@ -828,6 +879,10 @@ import QuartzCore
         }
         if turn.cursor < turn.queue.count && !turn.stale {
             let command = turn.queue[turn.cursor]
+            if command.op == "target_plan" || command.op == "follow_target" {
+                registerPlan(turn,on:frame)
+                return
+            }
             if command.op == "done" || command.op == "stop" {
                 turn.terminal = command.op
             } else if turn.approval == nil && canSend(command, in: turn) {
@@ -1079,13 +1134,14 @@ import QuartzCore
             turn.last = input
             turn.childAttempted = false
         } else if let target = task.vision.registry.target {
+            task.plan?.posted = input.id
             task.lastTrigger = (target.id, target.actionKey, task.vision.registry.epoch)
         }
         task.history[input.id] = RTActionRecord(
             id: input.id, request: input.request, revision: input.revision,
             seq: input.source.seq, target: input.targetID, targetEpoch: input.targetEpoch,
             geometry: task.vision.geometryEpoch, operation: command.op, x: command.x, y: command.y,
-            dependency: dependency)
+            dependency: dependency, step: input.local ? task.plan?.index : nil)
         queue.outstanding[input.id] = input
         retireFeedback()
         queue.feedback[input.id] = input

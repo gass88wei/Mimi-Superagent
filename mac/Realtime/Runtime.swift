@@ -166,7 +166,7 @@ extension RTSurface: RTInputSurface {}
     private var stopped: Bool { get { context.cancelled } set { context.cancelled = newValue } }
 
     init(surface: any RTInputSurface, model: RTModel, goal: String,
-         adapter: RTVisualAdapter? = nil, encoding: RTEncodingPort? = nil, deadline: @escaping () -> Double? = { nil },
+         adapter: RTVisualAdapter? = nil, bind: ((String) -> RTVisualAdapter?)? = nil, encoding: RTEncodingPort? = nil, deadline: @escaping () -> Double? = { nil },
          emit: @escaping ([String: Any]) -> Void,
          confirm: @escaping (Int, Int) async -> Bool,
          waitForFeedback: Bool = true, drained: @escaping () -> Void = {}) {
@@ -177,6 +177,7 @@ extension RTSurface: RTInputSurface {}
         self.context = PersistentTaskContext(surface:surface, goal:goal, adapter:adapter,
             authorize:confirm, deadline:deadline,
             encoding:encoding ?? RTEncodingPort(offer:{ frame in model.preencode(frame) }, cancel:{}))
+        self.context.bind = bind
         self.emit = emit
         self.confirm = confirm
     }
@@ -319,6 +320,8 @@ extension RTSurface: RTInputSurface {}
     func stop(_ reason: String) {
         guard !stopped else { return }
         stopped = true
+        context.completed = reason == "done"
+        if context.completed { record(["kind":"task_completed","source":"model","at":CACurrentMediaTime()]) }
         slot.close()
         surface.cancel()
         if model.high {

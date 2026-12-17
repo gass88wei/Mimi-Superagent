@@ -149,6 +149,35 @@ private struct Literals {
 
 @available(macOS 14.0, *)
 struct RTToolStream {
+    // One sealed function item carries a dependency chain. No coordinates or code.
+    static var planTool: [String:Any] {
+        let fields: [String:Any] = [
+            "title":["type":"string"],
+            "operation":["type":"string","enum":["click","doubleClick","rightClick","verify"]]
+        ]
+        let step: [String:Any] = ["type":"object","properties":fields,
+            "required":["title","operation"],"additionalProperties":false]
+        return ["type":"function","name":"target_plan",
+            "description":"Ordered actions on unique enabled controls by exact accessible title. Each later step requires a new screen and the named control. Optional final verify only checks control presence. Submit alone.",
+            "parameters":["type":"object","properties":["steps":["type":"array","items":step]],
+                          "required":["steps"],"additionalProperties":false] as [String:Any]]
+    }
+
+    static func plan(id: String, arguments: String) throws -> [RTCommand] {
+        guard let object = try JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String:Any],
+              object.count == 1, let steps = object["steps"] as? [[String:String]], !steps.isEmpty
+        else { throw ToolError.invalid }
+        return try steps.enumerated().map { index, step in
+            guard step.count == 2, let title = step["title"],
+                  !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+                  let op = step["operation"],
+                  ["click","doubleClick","rightClick"].contains(op) ||
+                    (op == "verify" && index > 0 && index == steps.count - 1)
+            else { throw ToolError.invalid }
+            return RTCommand(op:"target_plan", text:title, callID:id, dispatch:op)
+        }
+    }
+
     private struct Call {
         var id = "", name = "", args = ""
     }
