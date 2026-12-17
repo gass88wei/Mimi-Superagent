@@ -107,12 +107,13 @@ extension RuntimeTests {
             }
         }
 
-        // No stream frame follows the miss. Only the requested snapshot supplies one.
+        // Only the explicit on-demand comparison can request an independent image.
         do {
             let s = RTSurface()
             let m = RTModel()
             m.high = true
             m.gridOnly = true
+            m.onDemand = true
             var observed = false
             let r = RTRuntime(
                 surface: s, model: m, goal: "grid", emit: { _ in },
@@ -121,6 +122,7 @@ extension RuntimeTests {
             s.frame(RTFrame(seq: 1, scene: 1))
             await until { m.calls == [1] }
             m.emit([first], request: 1)
+            m.finish(request: 1)
             await until { s.callbacks.count == 1 }
             s.onSnapshot = {
                 s.onSnapshot = nil
@@ -128,14 +130,13 @@ extension RuntimeTests {
                 s.frame(RTFrame(seq: 2, scene: 1))
             }
             s.callbacks[0](true, CACurrentMediaTime())
-            m.finish(request: 1)
             await until { observed && m.calls.count >= 2 }
             precondition(m.calls == [1, 2] && s.posts == [1] && m.receipts == [1])
             m.emit([second], request: 2)
+            m.finish(request: 2)
             await until { s.callbacks.count == 2 }
             precondition(s.posts == [1, 2])
             s.callbacks[1](true, CACurrentMediaTime())
-            m.finish(request: 2)
             await until { m.receipts.count == 2 && m.prefixes == [1, 1] }
             precondition(!s.cancelled)
             r.stop("manual")

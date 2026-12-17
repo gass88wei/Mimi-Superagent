@@ -1,0 +1,178 @@
+import Foundation
+import QuartzCore
+
+@available(macOS 14, *)
+extension RuntimeTests {
+    static func persistentCases() async throws {
+        let adapter = RTVisualAdapter(id: "fixture", description: "recurring visual target") {
+            sample, previous, rect in
+            precondition(!Thread.isMainThread)
+            guard sample.scene > 0 else { return nil }
+            let x = sample.scene % 80 + 1
+            return RTVisualTarget(
+                id: "fixture", bounds: CGRect(x: x, y: 5, width: 4, height: 4),
+                signature: Data([UInt8(x)]), actionKey: Data([UInt8(sample.scene % 200)])
+            ) { _ in
+                precondition(!Thread.isMainThread)
+                return RTCommand(op: "click", x: x, y: 6)
+            }
+        }
+        let follow = RTCommand(
+            op: "follow_target", text: "fixture", callID: "intent", dispatch: "replacement")
+        let s = RTSurface()
+        let m = RTModel()
+        m.high = true
+        var events = [[String: Any]]()
+        let r = RTRuntime(
+            surface: s, model: m, goal: "continuous", adapter: adapter,
+            emit: { events.append($0) }, confirm: { _, _ in true })
+        s.onSnapshot = { fatalError("snapshot in streaming session") }
+        try await r.start()
+        let task = r.context
+        s.frame(RTFrame(seq: 1, scene: 1))
+        await until { m.calls == [1] && task.vision.registry.solution != nil }
+        precondition(s.posts.isEmpty)
+        s.frame(RTFrame(seq: 2, scene: 2))
+        await until { task.vision.registry.solution?.job.sample.seq == 2 }
+        m.emit([follow], request: 1)
+        await until { s.posts == [2] }
+        let down = CACurrentMediaTime()
+        await until { CACurrentMediaTime() > down }
+        s.frame(RTFrame(seq: 3, scene: 3))
+        await until { task.vision.registry.analyzed?.seq == 3 }
+        precondition(s.posts == [2] && m.calls == [1] && m.prefixes.isEmpty)
+        s.callbacks[0](true, down)
+        s.callbacks[0](true, down)
+        await until { s.posts == [2, 3] }
+        precondition(task.history[1]?.changedAt == 3 && task.history[2]?.dependency == 1)
+        // The model stream is still held after two actual posts.
+        precondition(m.prefixes.isEmpty)
+        m.finish(request: 1)
+        s.callbacks[1](true, CACurrentMediaTime())
+        await until { m.prefixes == [0] && task.actions.outstanding.isEmpty }
+        let epoch = task.vision.registry.epoch
+        for seq in 4...7 {
+            s.frame(RTFrame(seq: seq, scene: 3, outside: seq))
+            await until { task.vision.registry.analyzed?.seq == seq }
+        }
+        precondition(s.posts == [2, 3] && task.vision.registry.epoch == epoch && task.semantic != nil)
+        for seq in 8...48 {
+            s.frame(RTFrame(seq: seq, scene: seq))
+            await until { s.posts.last == seq }
+            s.callbacks.last!(true, CACurrentMediaTime())
+            await until { task.actions.outstanding.isEmpty }
+        }
+        precondition(s.posts.count == 43 && m.calls == [1] && task.history.count == 43)
+        precondition(task.vision.previous?.seq == 47 && task.vision.current?.seq == 48)
+        precondition(events.filter { $0["kind"] as? String == "semantic_registered" }.count == 1)
+        precondition(
+            events.filter { $0["kind"] as? String == "post" && $0["local"] as? Bool == true }.count == 43)
+        s.frame(RTFrame(seq: 49, scene: 49, space: 1))
+        await until { m.calls.count == 2 }
+        precondition(task.semantic == nil && task.vision.geometryEpoch == 2 && s.posts.count == 43)
+        m.emit([follow], request: 2)
+        await until { s.posts.last == 49 }
+        r.updateIntent("another", final: true)
+        await until { m.calls.count == 3 }
+        s.callbacks.last!(true, CACurrentMediaTime())
+        await until { task.actions.outstanding.isEmpty }
+        precondition(task.history[44]?.delivery == .delivered && task.semantic == nil)
+        r.stop("manual")
+        precondition(task.cancelled && task.vision.current == nil && task.history.count == 44)
+        print(
+            "Persistent tasks PASS: 43 local posts / 1 semantic request, held trailer, feedback first, revision, geometry"
+        )
+
+        // A position update changes the geometry of an instance but does not
+        // create a new occurrence. Disappearance rearms appearance policies.
+        for trigger in ["appearance", "replacement"] {
+            let u = RTSurface()
+            let v = RTModel()
+            v.high = true
+            let moving = RTVisualAdapter(id: "moving", description: "named object") { f, _, _ in
+                guard f.scene > 0 else { return nil }
+                let x = f.scene
+                return RTVisualTarget(
+                    id: "moving", bounds: CGRect(x: x, y: 0, width: 3, height: 3),
+                    signature: Data([UInt8(x)]), actionKey: Data([1])
+                ) { _ in
+                    RTCommand(op: "click", x: x, y: 1)
+                }
+            }
+            let run = RTRuntime(
+                surface: u, model: v, goal: "repeat", adapter: moving, emit: { _ in },
+                confirm: { _, _ in true })
+            try await run.start()
+            u.frame(RTFrame(seq: 1, scene: 10))
+            await until { v.calls.count == 1 }
+            let install = RTCommand(
+                op: "follow_target", text: "moving", callID: "watch", dispatch: trigger)
+            v.emit([install], request: 1)
+            v.finish(request: 1)
+            await until { u.posts == [1] }
+            u.callbacks[0](true, CACurrentMediaTime())
+            await until { run.context.actions.outstanding.isEmpty }
+            u.frame(RTFrame(seq: 2, scene: 40))
+            await until { run.context.vision.registry.solution?.job.sample.seq == 2 }
+            precondition(u.posts == [1] && run.context.history[1]?.effect == .changed)
+            run.confirmEffect(actionID: 1, success: true)
+            precondition(run.context.history[1]?.effect == .confirmed)
+            u.frame(RTFrame(seq: 3, scene: 0))
+            await until { run.context.vision.registry.analyzed?.seq == 3 }
+            if trigger == "replacement" {
+                await until { v.calls.count == 2 }
+                v.emit([install], request: 2)
+                v.finish(request: 2)
+            }
+            u.frame(RTFrame(seq: 4, scene: 40))
+            await until { u.posts == [1, 4] }
+            precondition(v.calls.count == (trigger == "appearance" ? 1 : 2))
+            run.stop("manual")
+            u.callbacks[1](true, CACurrentMediaTime())
+            await until { run.context.history[2]?.delivery == .delivered }
+            precondition(run.context.cancelled && u.posts == [1, 4])
+        }
+        print("Movement, disappearance, scoped redecision, explicit outcome and late L1 PASS")
+
+        for mode in ["correction", "takeover", "deadline", "conflict"] {
+            let u = RTSurface()
+            let v = RTModel()
+            v.high = true
+            var approval: CheckedContinuation<Bool, Never>?
+            var cutoff: Double?
+            var stopped: String?
+            let run = RTRuntime(
+                surface: u, model: v, goal: "test", adapter: adapter, deadline: { cutoff },
+                emit: { row in if row["kind"] as? String == "stopped" { stopped = row["reason"] as? String }
+                },
+                confirm: { _, _ in await withCheckedContinuation { approval = $0 } })
+            try await run.start()
+            u.frame(RTFrame(seq: 1, scene: 12))
+            await until { v.calls == [1] }
+            v.emit([follow], request: 1)
+            await until { approval != nil }
+            let old = approval!
+            approval = nil
+            switch mode {
+            case "correction": run.updateIntent("different", final: true)
+            case "takeover":
+                u.takeover("takeover")
+                await until { u.cancelled }
+            case "deadline": cutoff = CACurrentMediaTime() - 1
+            default: u.frame(RTFrame(seq: 2, scene: 16))
+            }
+            old.resume(returning: true)
+            if mode == "conflict" {
+                await until { approval != nil }
+                approval?.resume(returning: true)
+                await until { u.posts == [2] }
+                u.callbacks.last!(true, CACurrentMediaTime())
+            } else {
+                if mode == "deadline" { await until { stopped == "deadline" } }
+                if mode == "correction" { await until { v.calls.count == 2 } }
+                precondition(u.posts.isEmpty)
+            }
+            run.stop("manual")
+        }
+    }
+}

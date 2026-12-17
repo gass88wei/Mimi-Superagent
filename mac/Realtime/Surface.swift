@@ -107,6 +107,12 @@ struct RTFrame: @unchecked Sendable {
   fileprivate let binding: UUID
   fileprivate let stride: Int
   fileprivate let pixels: Data
+  var captureBounds: CGRect = .null
+  var displayBounds: CGRect = .null
+  func sameGeometry(as other: RTFrame) -> Bool {
+    binding == other.binding && width == other.width && height == other.height &&
+      captureBounds == other.captureBounds && displayBounds == other.displayBounds
+  }
 
   #if MIMI_FRAME_TESTS
   static func fixture(seq: Int, shown: Double, width: Int, height: Int,
@@ -119,7 +125,7 @@ struct RTFrame: @unchecked Sendable {
 
   func sameCapture(as other: RTFrame) -> Bool {
     // Inline Data exposes temporary addresses. Treat tiny frames as cache misses.
-    guard binding == other.binding, seq == other.seq, shown == other.shown,
+    guard sameGeometry(as:other), seq == other.seq, shown == other.shown,
       received == other.received, width == other.width, height == other.height,
       stride == other.stride, pixels.count > 15 else { return false }
     return pixels.withUnsafeBytes { (a: UnsafeRawBufferPointer) in
@@ -158,7 +164,7 @@ struct RTFrame: @unchecked Sendable {
   }
 
   func agrees(with newer: RTFrame, x: Int, y: Int) -> Bool {
-    guard contains(x, y), binding == newer.binding, width == newer.width, height == newer.height,
+    guard contains(x, y), sameGeometry(as:newer),
       seq <= newer.seq, shown <= newer.shown else { return false }
     if seq == newer.seq { return true }
     let left = max(0, x - 16)
@@ -166,12 +172,12 @@ struct RTFrame: @unchecked Sendable {
   }
 
   func changed(from old: RTFrame) -> Bool {
-    binding != old.binding || width != old.width || height != old.height ||
+    !sameGeometry(as:old) ||
       !matches(old, 0, width, 0, height)
   }
 
   func changedRegion(from old: RTFrame) -> CGRect? {
-    guard binding == old.binding, width == old.width, height == old.height else {
+    guard sameGeometry(as:old) else {
       return CGRect(x: 0, y: 0, width: width, height: height)
     }
     var left = width, right = 0, top = height, bottom = 0
@@ -241,6 +247,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   private var workspaceFrames = [UInt32:CGRect]() // frozen before starting capture
   private var keyboardWindow: UInt32? // main thread, set by a directed click
   private let onDemand, gridOnly, grounding: Bool
+  private let deadline: @Sendable () -> Double?
   private var snapshotSource: (SCContentFilter, SCStreamConfiguration)?
   private var generation = 0
   private let binding = UUID()
@@ -260,7 +267,9 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   // Main run loop only.
   private var tap: CFMachPort?
 
-  init(pid: Int32, windowID: UInt32, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false, gridOnly: Bool = false, grounding: Bool = false, workspace: [UInt32:Int32] = [:]) {
+  init(pid: Int32, windowID: UInt32, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false, gridOnly: Bool = false, grounding: Bool = false, workspace: [UInt32:Int32] = [:],
+       deadline: @escaping @Sendable () -> Double? = { nil }) {
+    self.deadline = deadline
     self.gridOnly = gridOnly
     self.grounding = gridOnly && grounding
     self.displayID = displayID
@@ -355,7 +364,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       try lock.withLock {
         guard !closed else { throw SurfaceError.inactive }
         bounds = rect
-        if onDemand || gridOnly { snapshotSource = (filter, config) }
+        if onDemand { snapshotSource = (filter, config) }
         stream = session
       }
       if onDemand { try await snapshot() }
@@ -461,8 +470,12 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     // The serial capture queue is the only producer. Keep diff work off the posting lock.
     let previous = lock.withLock { latest }
     guard shown >= (previous?.shown ?? 0) else { return false }
-    let frame = RTFrame(seq: (previous?.seq ?? 0) + 1, shown: shown, received: received,
+    var frame = RTFrame(seq: (previous?.seq ?? 0) + 1, shown: shown, received: received,
       width: width, height: height, binding: binding, stride: stride, pixels: data)
+    let initialBounds = lock.withLock { bounds }
+    guard let captureBounds = taskBounds(initialBounds) else { return false }
+    frame.captureBounds = captureBounds
+    frame.displayBounds = CGDisplayBounds(displayID ?? CGMainDisplayID())
     guard explicit || onDemand || mode.deliver(frame, after: previous) else { return false }
     lock.lock()
     guard !closed else { lock.unlock(); return false }
@@ -914,7 +927,9 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       return (bounds, generation)
     }
     let send: @MainActor () -> Void = { [self] in
-      guard let rect = taskBounds(rect) else { completion(false,0); return }
+      guard let rect = taskBounds(rect),
+            source.displayBounds.isNull || source.displayBounds == CGDisplayBounds(displayID ?? CGMainDisplayID()),
+            source.captureBounds.isNull || source.captureBounds == rect else { completion(false,0); return }
       let point: CGPoint
       if let spatial {
         guard gridOnly, grounding, !desktop, spatial["slq_ox"] == rect.minX, spatial["slq_oy"] == rect.minY,
@@ -955,6 +970,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
         guard !closed, ticket == generation, let latest, source.agrees(with: latest, x: x, y: y),
               spatial == nil || !latest.changed(from:source) else { return 0 }
         let at = CACurrentMediaTime()
+        if let limit=deadline(), at >= limit { return 0 }
         if let route, let owner {
           sendToTask(down,window:route,owner:owner)
           sendToTask(up,window:route,owner:owner)

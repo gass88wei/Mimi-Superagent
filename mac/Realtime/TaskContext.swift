@@ -1,0 +1,250 @@
+import CoreGraphics
+import Foundation
+
+/// A detector owns the interpretation of its input, not the right to post events.
+/// The solver closes over immutable features only. No model or capture handles.
+@available(macOS 14, *)
+struct RTVisualTarget: Sendable {
+    let id: String
+    let bounds: CGRect  // source pixels
+    let signature: Data  // exact equality of relevant features
+    let actionKey: Data  // may stay constant across geometry changes
+    let solve: @Sendable (RTCommand?) -> RTCommand?
+}
+
+@available(macOS 14, *)
+struct RTVisualAdapter: Sendable {
+    let id: String
+    let description: String
+    var validate: @MainActor @Sendable (RTFrame, RTCommand) -> Bool = { _, _ in true }
+    let analyze: @Sendable (RTFrame, RTVisualTarget?, CGRect) -> RTVisualTarget?
+}
+
+/// At most one active job and the newest waiting snapshot. Consumers run on
+/// MainActor, but extraction, comparisons and solving never inherit its executor.
+@MainActor
+final class RTLatestWork<Job: Sendable, Output: Sendable> {
+    private var worker: Task<Void, Never>?
+    private var pending: Job?
+    private var closed = false
+
+    func offer(
+        _ job: Job, refresh: @escaping @MainActor (Job) -> Job = { $0 },
+        compute: @escaping @Sendable (Job) -> Output,
+        consume: @escaping @MainActor (Job, Output) -> Void
+    ) {
+        guard !closed else { return }
+        if worker != nil {
+            pending = job
+            return
+        }
+        worker = Task { [weak self] in
+            let output = await Task.detached(priority: .userInitiated) { compute(job) }.value
+            guard let self, !self.closed else { return }
+            self.worker = nil
+            let next = self.pending
+            self.pending = nil
+            consume(job, output)
+            if let next, self.worker == nil {
+                self.offer(refresh(next), refresh: refresh, compute: compute, consume: consume)
+            }
+        }
+    }
+
+    func discardPending() { pending = nil }
+    func close() {
+        closed = true
+        pending = nil
+        worker?.cancel()
+        worker = nil
+    }
+}
+
+@available(macOS 14, *)
+struct RTTaskStamp: Sendable, Equatable {
+    let id: UUID
+    let revision, geometry: Int
+}
+
+@available(macOS 14, *)
+struct SemanticIntent {
+    let stamp: RTTaskStamp
+    let request: Int
+    let targetID: String
+    let callID: String
+    let operation: String
+    let trigger: String
+}
+
+@available(macOS 14, *)
+struct RTTrackingJob: Sendable {
+    let stamp: RTTaskStamp
+    let sample: RTFrame
+    let base: RTFrame?
+    let previous: RTVisualTarget?
+    let adapter: RTVisualAdapter
+
+    func compute() -> (CGRect?, RTVisualTarget?) {
+        let dirty: CGRect?
+        if let base {
+            dirty = sample.changedRegion(from: base)
+        } else {
+            dirty = CGRect(x: 0, y: 0, width: sample.width, height: sample.height)
+        }
+        guard let dirty else { return (nil, previous) }
+        return (dirty, adapter.analyze(sample, previous, dirty))
+    }
+}
+
+@available(macOS 14, *)
+struct RTSpatialJob: Sendable {
+    let stamp: RTTaskStamp
+    let sample: RTFrame
+    let target: RTVisualTarget
+    let epoch: Int
+    let dependency: Int?
+    let previous: RTCommand?
+}
+
+@available(macOS 14, *)
+struct RTPlannedAction {
+    let job: RTSpatialJob
+    let command: RTCommand
+}
+
+@available(macOS 14, *)
+@MainActor final class TargetRegistry {
+    private(set) var epoch = 0
+    private(set) var target: RTVisualTarget?
+    private(set) var analyzed: RTFrame?
+    var solution: RTPlannedAction?
+    var solving: RTSpatialJob?
+    var unavailable: Int?
+
+    func update(_ value: RTVisualTarget?, on frame: RTFrame) {
+        if target?.id != value?.id || target?.signature != value?.signature
+            || target?.bounds != value?.bounds || target?.actionKey != value?.actionKey
+        {
+            epoch += 1
+            solution = nil
+            solving = nil
+            unavailable = nil
+        }
+        analyzed = frame
+        target = value
+    }
+
+    func reset() {
+        epoch += 1
+        target = nil
+        analyzed = nil
+        solution = nil
+        solving = nil
+        unavailable = nil
+    }
+}
+
+@available(macOS 14, *)
+struct RTEncodingPort {
+    let offer: (RTFrame) -> Void
+    let cancel: () -> Void
+}
+
+@available(macOS 14, *)
+@MainActor final class PersistentVisionState {
+    let registry = TargetRegistry()
+    let tracking = RTLatestWork<RTTrackingJob, (CGRect?, RTVisualTarget?)>()
+    let spatial = RTLatestWork<RTSpatialJob, RTCommand?>()
+    let adapter: RTVisualAdapter?
+    let encoding: RTEncodingPort
+    private(set) var current: RTFrame?
+    private(set) var previous: RTFrame?
+    private(set) var geometryEpoch = 0
+    var dirty: CGRect?
+
+    init(adapter: RTVisualAdapter?, encoding: RTEncodingPort) {
+        self.adapter = adapter
+        self.encoding = encoding
+    }
+
+    func accept(_ frame: RTFrame) -> Bool {
+        let moved = current.map { !frame.sameGeometry(as: $0) } ?? false
+        if moved || current == nil { geometryEpoch += 1 }
+        previous = moved ? nil : current
+        current = frame
+        if moved {
+            registry.reset()
+            dirty = nil
+        }
+        encoding.offer(frame)
+        return moved
+    }
+
+    func stop() {
+        encoding.cancel()
+        tracking.close()
+        spatial.close()
+        registry.reset()
+        current = nil
+        previous = nil
+    }
+}
+
+@available(macOS 14, *)
+struct RTActionRecord {
+    enum Delivery { case posted, delivered, failed, partial, unknown }
+    let id, request, revision, seq: Int
+    let target: String?
+    let targetEpoch: Int?
+    let geometry: Int
+    let operation: String
+    let x, y: Int
+    let dependency: Int?
+    var delivery = Delivery.posted
+    var down: Double?
+    var changedAt: Int?
+    // A pixel change is evidence only. Only an independent verifier may
+    // classify the outcome as successful or failed.
+    enum Effect { case unknown, changed, confirmed, rejected }
+    var effect = Effect.unknown
+}
+
+/// The runtime is the only owner of task identity, authorization, revision
+/// and durable input state. Histories contain metadata, never old pixel buffers.
+@available(macOS 14, *)
+@MainActor final class PersistentTaskContext {
+    let id = UUID()
+    let vision: PersistentVisionState
+    let actions = RTActionQueue()
+    let surface: any RTInputSurface
+    let authorize: (Int, Int) async -> Bool
+    let deadline: () -> Double?
+    var goal: String
+    var revision: Int
+    var final = true
+    var ready: Bool
+    var started = false
+    var cancelled = false
+    var semantic: SemanticIntent?
+    var decisions = [(Int, Int, String)]()
+    var history = [Int: RTActionRecord]()
+    var lastClick: (id: Int, command: RTCommand)?
+    var lastTrigger: (target: String, key: Data, epoch: Int)?
+    var requestID = 0
+    var actionID = 0
+    var stamp: RTTaskStamp { .init(id: id, revision: revision, geometry: vision.geometryEpoch) }
+
+    init(
+        surface: any RTInputSurface, goal: String, adapter: RTVisualAdapter?,
+        authorize: @escaping (Int, Int) async -> Bool, deadline: @escaping () -> Double?,
+        encoding: RTEncodingPort
+    ) {
+        self.surface = surface
+        self.authorize = authorize
+        self.deadline = deadline
+        self.goal = goal
+        self.revision = goal.isEmpty ? 0 : 1
+        self.ready = !goal.isEmpty
+        self.vision = PersistentVisionState(adapter: adapter, encoding: encoding)
+    }
+}

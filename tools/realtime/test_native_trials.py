@@ -497,6 +497,62 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             clean(dict(rows[-1], request_id=1.2))
 
+    def test_persistent_clicks(self):
+        meta = dict(request_id=8, task_id="01234567-89ab-cdef-0123-456789abcdef",
+                    geometry_epoch=1, target_epoch=2, target_id="private", intent_version=3)
+        rows = [
+            ROWS[0], ROWS[3],
+            dict(ROWS[1], **meta, model_ms=300),
+            dict(meta, kind="network", at=6, total_tokens=12, ttfb_ms=40),
+            dict(meta, kind="semantic_registered", at=3.6),
+            dict(meta, kind="tracking_ready", at=3.61),
+            dict(meta, kind="spatial_ready", at=3.62),
+            dict(meta, kind="observation_requested", at=5, duplicate=True),
+            dict(meta, kind="plan_invalidated", at=6),
+            dict(meta, kind="target_unavailable", at=7),
+        ]
+        for aid, seq, at in [(1, 7, 3.7), (2, 9, 5.5)]:
+            rows.extend([
+                dict(meta, kind="post", action_id=aid, local=True, seq=seq, at=at, x=1, y=2),
+                dict(meta, kind="receipt", action_id=aid, seq=seq, at=at+.2, down=at+.1, ok=True),
+                dict(meta, kind="feedback", action_id=aid, at=at+.3, visual_feedback_observed=True),
+            ])
+        board = list(BOARD)
+        board[4] = dict(board[4], x=1, y=2)
+        safe = list(map(clean, rows))
+        self.assertNotIn("private", json.dumps(safe))
+        self.assertEqual(safe[2]["target_epoch"], 2)
+        result = metrics(board, safe)
+        p = result["persistent"]
+        for key in ("semantic_registered", "requests", "observation_requested",
+                    "duplicate_events", "tracking_ready", "spatial_ready",
+                    "plan_invalidated", "target_unavailable"):
+            self.assertEqual(p[key], 1)
+        self.assertEqual((p["local_posts"], p["local_receipts"], p["local_ok"]), (2, 2, 2))
+        self.assertEqual([a["seq"] for a in p["per_action"]], [7, 9])
+        self.assertAlmostEqual(p["per_action"][1]["post_to_down_ms"], 100)
+        self.assertEqual(result["connection"]["total_tokens"]["total"], 12)
+        self.assertEqual(result["segments_ms"]["model"]["n"], 1)
+        self.assertNotIn("decision_to_post", result["segments_ms"])
+        self.assertEqual(result["parsed_action_pairs"], 0)
+        self.assertEqual((result["l1_ok"], result["l2_hits"], result["l3_observed"]), (2, 1, 2))
+        hit = result["per_hit"][0]["segments_ms"]
+        self.assertIsNone(hit["ttfb"])
+        self.assertIsNone(hit["request_to_parsed"])
+        self.assertAlmostEqual(hit["post_to_down"], 100)
+        replay = metrics(board, safe + [safe[-3]])
+        self.assertEqual(replay["persistent"]["deduplicated_posts"], 1)
+        self.assertEqual(replay["posted_actions"], 2)
+        self.assertIn("duplicate_post", replay["concurrency"]["violations"])
+
+    def test_local_after_warmup(self):
+        rows = [dict(kind="decision", request_id=1, request=1, at=2),
+                dict(kind="post", request_id=1, action_id=4, local=True, at=4)]
+        result = metrics(BOARD, rows)
+        self.assertEqual(result["persistent"]["requests"], 0)
+        self.assertEqual(result["missing_receipts"], 1)
+        self.assertIsNone(result["persistent"]["per_action"][0]["post_to_receipt_ms"])
+
     def test_receipt_without_board_hit(self):
         board = BOARD[:4] + [dict(BOARD[-1], hits=0, misses=0)]
         result = metrics(board, ROWS)

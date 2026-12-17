@@ -7,6 +7,11 @@ struct RTFrame: @unchecked Sendable {
     let seq: Int
     let scene: Int
     var outside = 0
+    var space = 0
+    func sameGeometry(as old: Self) -> Bool { space == old.space }
+    func changedRegion(from old: Self) -> CGRect? {
+        changed(from:old) ? CGRect(x:0,y:0,width:width,height:height) : nil
+    }
     let width = 100, height = 100
     let shown = CACurrentMediaTime(), received = CACurrentMediaTime()
     func changed(from old: Self) -> Bool { scene != old.scene || outside != old.outside }
@@ -331,7 +336,7 @@ struct RTDecision: Sendable {
                 precondition(s.posts.isEmpty)
                 continue
             }
-            if mode == "ondemand" {
+            if m.onDemand {
                 s.frame(RTFrame(seq:2,scene:1))
                 await until { m.offered.last == 2 }
                 precondition(s.posts.isEmpty)
@@ -364,21 +369,15 @@ struct RTDecision: Sendable {
                 await until { s.cancelled }
                 precondition(s.posts == [1] && events.contains { $0["reason"] as? String == "partial_input" })
             case "no_change":
-                s.onSnapshot = { s.frame(RTFrame(seq:2,scene:1)) }
-                m.emit([RTCommand(op:"done",callID:"end")],request:1)
+                s.onSnapshot = { fatalError("streaming mode took an independent screenshot") }
                 m.finish(request:1)
                 s.callbacks[0](true,down)
-                await until { m.calls == [1,2] }
-                precondition(m.observations[2]?.contains("(5,5)") == true)
-                s.onSnapshot = { s.frame(RTFrame(seq:3,scene:1)) }
-                m.emit([click],request:2)
-                m.finish(request:2)
-                await until { m.calls == [1,2,3] }
-                precondition(m.observations[3]?.contains("withheld") == true && s.posts == [1])
-                m.emit([click],request:3)
-                m.finish(request:3)
-                await until { seen("grid_unresolved") }
-                precondition(s.posts == [1] && !s.cancelled)
+                await until { m.prefixes == [1] }
+                s.frame(RTFrame(seq:2,scene:1))
+                await until { m.offered.last == 2 }
+                precondition(m.calls == [1] && s.posts == [1])
+                s.frame(RTFrame(seq:3,scene:2))
+                await until { m.calls == [1,3] }
             case "revert", "burst", "error":
                 s.frame(RTFrame(seq:2,scene:2))
                 await until { m.calls == [1,2] }
@@ -561,6 +560,7 @@ struct RTDecision: Sendable {
     }
 
     static func main() async throws {
+        try await persistentCases()
         try await desktopHandoffs()
         try await conflictAtAuthorization()
         try await races()

@@ -15,6 +15,9 @@ struct RTVisionImage: Sendable {
 @available(macOS 14.0, *)
 struct RTPrepared: Sendable {
   let images: [RTVisionImage]
+  let frameSequence: Int
+  let shown: Double
+  let bounds: CGRect
   let timings: [String: Double]
 
   func sourcePoint(x: Int, y: Int) throws -> (Int, Int) {
@@ -36,7 +39,8 @@ final class RTIngress: @unchecked Sendable {
   private var pending: RTFrame?
   private var scheduled = false
   private var cancelled = false
-  private var newest = Int.min
+  private var newest: RTFrame?
+  var latestOffered: RTFrame? { lock.withLock { newest } }
 
   // Only the utility queue touches decoded history and encoded output.
   private var cache: (frame: RTFrame, output: RTPrepared, speculative: Bool)?
@@ -57,11 +61,11 @@ final class RTIngress: @unchecked Sendable {
   }
 
   func offer(_ frame: RTFrame) {
-    guard preencode == "1" else { return }
     lock.lock()
     defer { lock.unlock() }
-    guard !cancelled, frame.seq > newest else { return }
-    newest = frame.seq
+    guard !cancelled, newest.map({ frame.seq > $0.seq }) ?? true else { return }
+    newest = frame
+    guard preencode == "1" else { return }
     pending = frame
     if !scheduled {
       scheduled = true
@@ -99,6 +103,7 @@ final class RTIngress: @unchecked Sendable {
   func cancel() {
     lock.withLock {
       cancelled = true
+      newest = nil
       pending = nil
     }
     queue.async { self.cache = nil }
@@ -117,14 +122,14 @@ final class RTIngress: @unchecked Sendable {
     if let cache, frame.sameCapture(as: cache.frame) {
       var times = cache.output.timings
       times["preencode_hit"] = cache.speculative ? 1 : 0
-      return RTPrepared(images: cache.output.images, timings: times)
+      return RTPrepared(images: cache.output.images, frameSequence:frame.seq, shown:frame.shown, bounds:frame.captureBounds, timings: times)
     }
     let full = CGRect(x: 0, y: 0, width: frame.width, height: frame.height)
     var previous: RTFrame?
     var diff: CGRect?
     // Out-of-order requests get a standalone image and cannot replace history.
     let advances = old.map { frame.seq > $0.seq && frame.shown >= $0.shown } ?? true
-    if advances, let cache {
+    if advances, let cache, frame.sameGeometry(as:cache.frame) {
       // Full-frame sessions only need a changed/unchanged answer. Avoid
       // scanning every tile to construct a crop that will never be used.
       let change = policy == "full"
@@ -140,7 +145,7 @@ final class RTIngress: @unchecked Sendable {
         for key in ["policy_at", "encode_start", "encode_end", "base64_end"] { times[key] = now }
         times["preencode_hit"] = 0
         times["unchanged_reuse"] = 1
-        let output = RTPrepared(images: cache.output.images, timings: times)
+        let output = RTPrepared(images: cache.output.images, frameSequence:frame.seq, shown:frame.shown, bounds:frame.captureBounds, timings: times)
         self.cache = (frame, output, speculative)
         return output
       }
@@ -171,7 +176,7 @@ final class RTIngress: @unchecked Sendable {
         height: item.height, base64: item.data.base64EncodedString(), rect: input.1)
     }
     try check()
-    let output = RTPrepared(images: images, timings: [
+    let output = RTPrepared(images: images, frameSequence:frame.seq, shown:frame.shown, bounds:frame.captureBounds, timings: [
       "policy_at": policyAt, "encode_start": start, "encode_end": end,
       "base64_end": CACurrentMediaTime(), "preencode_hit": 0,
       "image_bytes": Double(images.reduce(0) { $0 + $1.data.count }),

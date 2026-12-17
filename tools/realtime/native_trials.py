@@ -14,6 +14,7 @@ import os
 import statistics
 import sys
 import time
+from uuid import UUID
 from collections import defaultdict
 from pathlib import Path
 
@@ -55,7 +56,11 @@ NETWORK = [
     "transaction_ms",
 ]
 GROUPED = {"network", "frame", "decision", "validated", "post", "receipt"}
-EXTRA = set(VISUAL) | {
+PERSISTENT_EVENTS = (
+    "semantic_registered", "tracking_ready", "spatial_ready",
+    "plan_invalidated", "target_unavailable",
+)
+EXTRA = set(PERSISTENT_EVENTS) | set(VISUAL) | {
     "request_started",
     "item_ready",
     "waiting_for_frame",
@@ -138,7 +143,7 @@ def clean(event, board=False):
     if kind == "post":
         fields.update("slq_x slq_y slq_ox slq_oy slq_side slq_columns slq_a slq_b slq_history slq_holes slq_extract_ms slq_solve_ms".split())
     if not board:
-        fields.update(COUNTERS, EXTRA_MARKS, FLAGS, MARKS, {"request_id", "action_id"})
+        fields.update(COUNTERS, EXTRA_MARKS, FLAGS, MARKS, {"request_id", "action_id", "geometry_epoch", "target_epoch"})
     if board:
         fields = fields.union(
             [
@@ -164,7 +169,7 @@ def clean(event, board=False):
             continue
         if type(value) not in (int, float) or not math.isfinite(value):
             raise ValueError("invalid number")
-        if name in ("request_id", "action_id") and (value < 0 or int(value) != value):
+        if name in ("request_id", "action_id", "geometry_epoch", "target_epoch") and (value < 0 or int(value) != value):
             raise ValueError("invalid identifier")
         if (name in FLAGS or name == "superseded") and value not in (0, 1):
             raise ValueError("invalid flag")
@@ -177,6 +182,15 @@ def clean(event, board=False):
         if name in event and type(event[name]) is bool:
             row[name] = event[name]
     if not board:
+        # Never persist target_id, which may contain private application text.
+        if event.get("task_id") is not None:
+            if not isinstance(event["task_id"], str):
+                raise ValueError("invalid task identifier")
+            row["task_id"] = str(UUID(event["task_id"]))
+        if kind == "post" and "local" in event:
+            if type(event["local"]) is not bool:
+                raise ValueError("invalid local flag")
+            row["local"] = event["local"]
         if kind == "post" and event.get("op") == "click":
             row["op"] = "click"
         if event.get("level") in ("L1", "L3"):
@@ -463,6 +477,7 @@ def metrics(board, runtime):
         requests.pop(key, None)
     scored = {seq for seq, at in requests.items() if start <= at < end}
     posts = {seq for seq, row in groups["post"].items() if start <= row["at"] < end}
+    local = {key for key, post in groups["post"].items() if post.get("local")}
     # Feedback may cross the warm-up boundary. Count an identified event
     # only when its corresponding action belongs to this scoring window.
     observed -= observed_ids - posts
@@ -537,6 +552,8 @@ def metrics(board, runtime):
         span("request", "parsed", data)
         request_data = data
         for action in actions[seq]:
+            if action in local:
+                continue
             data = dict(request_data, action_id=action[1])
             if action in groups["validated"]:
                 data["validated"] = groups["validated"][action]["at"]
@@ -568,6 +585,38 @@ def metrics(board, runtime):
             span("decision", "validated", data)
             span("validated", "down", data)
             span("shown", "down", data)
+
+    # A local dispatch can outlive its originating request's scoring window.
+    # Only use the current frame and measured action timestamps.
+    timings = []
+    for action in sorted(local & posts, key=lambda k: groups["post"][k]["at"]):
+        post = groups["post"][action]
+        receipt = groups["receipt"].get(action)
+        frame_id = post.get("seq", post.get("frame_seq"))
+        data = dict(seq=frame_id, request_id=post.get("request_id"),
+                    action_id=action[1], post=post["at"])
+        frame = groups["frame"].get(frame_id, {})
+        for mark in ("shown", "received"):
+            if mark in frame:
+                data[mark] = frame[mark]
+        if action in groups["validated"]:
+            data["validated"] = groups["validated"][action]["at"]
+        if receipt:
+            data["receipt"] = receipt["at"]
+            pending.append((frame_id, post["at"], receipt["at"]))
+            if receipt["ok"] and "down" in receipt:
+                data["down"] = receipt["down"]
+                clicks[action] = (data, post, {})
+        timing = {k: data[k] for k in ("request_id", "action_id", "seq")}
+        timing["ok"] = receipt["ok"] if receipt else None
+        for a, b in (("shown", "down"), ("validated", "down"), ("post", "down"),
+                     ("down", "receipt"), ("post", "receipt")):
+            span(a, b, data)
+            timing[f"{a}_to_{b}_ms"] = (
+                (data[b] - data[a]) * 1000
+                if a in data and b in data and start <= data[a] <= data[b] else None
+            )
+        timings.append(timing)
 
     def concurrent(intervals):
         return sum(
@@ -718,8 +767,29 @@ def metrics(board, runtime):
         if observation in seen:
             repeated.append(groups["network"].get(identity, {}).get("reasoning_tokens"))
         seen.add(observation)
+    window = [r for r in runtime if start <= r["at"] < end]
+    persistent = {
+        kind: sum(r["kind"] == kind for r in window)
+        for kind in (*PERSISTENT_EVENTS, "observation_requested")
+    }
+    persistent.update(
+        requests=len(scored),
+        session_requests=len(starts),
+        session_registrations=sum(r["kind"] == "semantic_registered" for r in runtime),
+        session_snapshots=sum(r["kind"] == "observation_requested" for r in runtime),
+        local_posts=len(timings),
+        local_receipts=sum(t["ok"] is not None for t in timings),
+        local_ok=sum(t["ok"] is True for t in timings),
+        # Exact post replays collapse in groups. Explicit duplicate flags
+        # are producer observations and may describe other event types.
+        deduplicated_posts=sum(r["kind"] == "post" and r.get("local") is True
+                               for r in window) - len(timings),
+        duplicate_events=sum(r.get("duplicate") is True for r in window),
+        per_action=timings,
+    )
     return dict(
         score,
+        persistent=persistent,
         repeated_frame_requests=len(repeated) if seen else None,
         repeated_frame_reasoning_tokens=sum(repeated) if seen and None not in repeated else None,
         hits_per_second=score["hits"] / 60,
@@ -871,6 +941,8 @@ def early_stop(board, runtime):
                   if r["kind"] == "visible" and r["turn"] == 1), None)
     if len(stops) == 1 and start is not None:
         stop = stops[0]
+        if stop["reason"] == "deadline" and stop["at"] >= start + 60:
+            return stop
         if (stop["reason"] in {"feedback_unknown", "model_failed", "invalid_stream", "provider_failed", "transport_failed", "done"}
                 and start <= stop["at"] < start + 60):
             return stop
@@ -911,6 +983,11 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
             file.write(encoded + "\n")
             file.flush()
             rows.append(row)
+            if dual60 and rows is board and row["kind"] == "visible" and row["turn"] == 1:
+                # The target owns timing. Do not disclose coordinates or board state.
+                mimi.stdin.write((str(row["shown"] + 60) + "\n").encode("ascii"))
+                await mimi.stdin.drain()
+                mimi.stdin.close()
             # A static missed warm-up has no scoreboard deadline. A model
             # asking to park after fresh re-observation is not a completed run.
             if rows is runtime and row["kind"] == "grid_unresolved":
@@ -966,15 +1043,16 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
                 str(ready["window"]),
                 "--key-lease" if key_lease else "--key-stdin",
                 "--benchmark-grid",
-                *(["--grounding","--slq"] if dual60 else ["--grounding"] if grounding else []),
-                stdin=asyncio.subprocess.DEVNULL if key_lease else asyncio.subprocess.PIPE,
+                *(["--grounding","--slq","--deadline-stdin"] if dual60 else ["--grounding"] if grounding else []),
+                stdin=asyncio.subprocess.DEVNULL if key_lease and not dual60 else asyncio.subprocess.PIPE,
             )
             observer = asyncio.create_task(observe(mimi, usage))
             tasks.append(observer)
             if not key_lease:
                 mimi.stdin.write((key + "\n").encode())
                 await mimi.stdin.drain()
-                mimi.stdin.close()
+                if not dual60:
+                    mimi.stdin.close()
             scored = asyncio.create_task(read(target_proc, board, bf, "complete"))
             logged = asyncio.create_task(read(mimi, runtime, rf, None))
             tasks.extend([scored, logged])
@@ -1022,7 +1100,14 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
                 result.update(status="FAIL", error="runtime ended early " + reason,
                               reason=reason, active_seconds=stop["at"] - (board[-1]["deadline"] - 60))
                 return result
-            if not result["scored_requests"] or not result["l1_ok"]:
+            if dual60:
+                counts = result["persistent"]
+                if not any(r["kind"] == "semantic_registered" for r in runtime) or not counts["local_ok"]:
+                    raise RoundFailure("missing persistent execution evidence")
+                if any(r["kind"] == "receipt" and r.get("down", 0) >= board[-1]["deadline"]
+                       for r in runtime):
+                    raise RoundFailure("input after scoring deadline")
+            elif not result["scored_requests"] or not result["l1_ok"]:
                 raise RoundFailure("no native click evidence")
             if result["concurrency"]["violations"]:
                 result.update(status="FAIL", error="inconsistent concurrency trace")

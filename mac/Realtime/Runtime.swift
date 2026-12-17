@@ -7,6 +7,7 @@ final class RTFrameSlot: @unchecked Sendable {
     private var frame: RTFrame?
     private var closed = false
     private var overwrittenChange = false
+    private var evidence: RTFrame?
     private var delivered: RTFrame?
     private var prediction: RTFrame?
 
@@ -29,7 +30,7 @@ final class RTFrameSlot: @unchecked Sendable {
     // Only the empty-to-full transition queues a main-thread drain.
     func offer(_ next: RTFrame) -> Bool {
         lock.withLock {
-            guard !closed, frame.map({ next.seq > $0.seq }) ?? true else { return false }
+            guard !closed, (frame ?? delivered).map({ next.seq > $0.seq }) ?? true else { return false }
             let schedule = frame == nil
             // Retain evidence of an intervening scene even when the latest
             // sample returns to the predicted image before MainActor drains.
@@ -37,19 +38,26 @@ final class RTFrameSlot: @unchecked Sendable {
                 // Adjacent frames can be within RGB tolerance even if an
                 // intermediate one differs materially from the fixed source.
                 overwrittenChange = frame.changed(from: fixed)
+                if overwrittenChange { evidence = frame }
             }
             frame = next
             return schedule
         }
     }
 
-    func takeBurst() -> (frame: RTFrame, conflict: Bool)? {
+    func takeBurst() -> (frame: RTFrame, conflict: Bool, evidence: RTFrame?)? {
         lock.withLock {
             guard let value = frame else { return nil }
             frame = nil
             delivered = value
-            defer { overwrittenChange = false }
-            return (value, overwrittenChange)
+            defer { overwrittenChange = false; evidence = nil }
+            return (value, overwrittenChange, evidence)
+        }
+    }
+
+    func current(_ source: RTFrame) -> Bool {
+        lock.withLock {
+            !closed && !overwrittenChange && (frame.map { $0.sameGeometry(as:source) && !$0.changed(from:source) } ?? true)
         }
     }
 
@@ -60,6 +68,7 @@ final class RTFrameSlot: @unchecked Sendable {
             closed = true
             delivered = nil
             prediction = nil
+            evidence = nil
             frame = nil
         }
     }
@@ -92,9 +101,10 @@ extension RTSurface: RTInputSurface {}
     private let slot = RTFrameSlot()
     private let surface: any RTInputSurface
     private let model: RTModel
-    private var goal: String
-    private var version = 0
-    private var final = true
+    let context: PersistentTaskContext
+    private var goal: String { get { context.goal } set { context.goal = newValue } }
+    private var version: Int { get { context.revision } set { context.revision = newValue } }
+    private var final: Bool { get { context.final } set { context.final = newValue } }
     private var spoken = false
     private var warmed = false
     private var actionID = 0
@@ -121,11 +131,10 @@ extension RTSurface: RTInputSurface {}
     private let emit: ([String: Any]) -> Void
     private let confirm: (Int, Int) async -> Bool
 
-    private var started = false
-    // High owns its own producer tasks and input queue. Only lifecycle,
-    // frame coalescing and the network report sink are shared with legacy.
+    private var started: Bool { get { context.started } set { context.started = newValue } }
     private lazy var live = RTHighLoop(
-        model: model, surface: surface, confirm: confirm, emit: emit,
+        model: model, task: context, emit: emit,
+        current: { [weak self] in self?.slot.current($0) ?? false },
         drain: { [weak self] in self?.drainFrame() },
         watch: { [weak self] in self?.slot.watch($0) },
         claim: { [weak self] in self?.slot.claim($0) ?? false },
@@ -138,7 +147,7 @@ extension RTSurface: RTInputSurface {}
         end: { [weak self] reason in self?.stop(reason) }
     )
     private var decision: Task<Void, Never>?
-    private var latest: RTFrame?
+    private var latest: RTFrame? { context.vision.current }
     private var baseline: RTFrame? {
         didSet { differs = nil }
     }
@@ -155,9 +164,10 @@ extension RTSurface: RTInputSurface {}
         return changed
     }
     private var pending = 0
-    private var stopped = false
+    private var stopped: Bool { get { context.cancelled } set { context.cancelled = newValue } }
 
     init(surface: any RTInputSurface, model: RTModel, goal: String,
+         adapter: RTVisualAdapter? = nil, encoding: RTEncodingPort? = nil, deadline: @escaping () -> Double? = { nil },
          emit: @escaping ([String: Any]) -> Void,
          confirm: @escaping (Int, Int) async -> Bool,
          waitForFeedback: Bool = true, drained: @escaping () -> Void = {}) {
@@ -165,8 +175,9 @@ extension RTSurface: RTInputSurface {}
         self.drained = drained
         self.surface = surface
         self.model = model
-        self.goal = goal
-        version = goal.isEmpty ? 0 : 1
+        self.context = PersistentTaskContext(surface:surface, goal:goal, adapter:adapter,
+            authorize:confirm, deadline:deadline,
+            encoding:encoding ?? RTEncodingPort(offer:{ frame in model.preencode(frame) }, cancel:{}))
         self.emit = emit
         self.confirm = confirm
     }
@@ -201,6 +212,7 @@ extension RTSurface: RTInputSurface {}
 
     private func record(_ fields: [String: Any], _ revision: Int? = nil, id: Int? = nil, action: Int? = nil) {
         var event = fields
+        event["task_id"] = context.id.uuidString
         if let kind = fields["kind"] as? String, kind != "frame", kind != "stopped" {
             event["request_id"] = id ?? requestID
             if ["validated", "authorized", "post", "receipt", "feedback", "feedback_deferred",
@@ -272,8 +284,7 @@ extension RTSurface: RTInputSurface {}
         goal = next
         self.final = final
         if model.high {
-            live.intent(next, revision: version, final: final, compatible: compatible,
-                        ready: final || key != nil)
+            live.dispatch(.revised(compatible:compatible,ready:final || key != nil))
             return
         }
         if !compatible {
@@ -312,13 +323,13 @@ extension RTSurface: RTInputSurface {}
         slot.close()
         surface.cancel()
         if model.high {
-            live.stop()
+            live.dispatch(.cancel)
             observedCount = live.observed
             unknownCount = live.unknown
         }
         decision?.cancel()
         wake()
-        latest = nil
+        context.vision.stop()
         baseline = nil
         surface.stop()
         for action in actions.values {
@@ -341,21 +352,30 @@ extension RTSurface: RTInputSurface {}
         }
     }
 
+    // Optional, independent application acknowledgement. Neither L1 nor a
+    // visual transition is sufficient to claim task success.
+    func confirmEffect(actionID: Int, success: Bool) {
+        guard let record = context.history[actionID],
+              record.effect == .unknown || record.effect == .changed else { return }
+        context.history[actionID]?.effect = success ? .confirmed : .rejected
+    }
+
     private func active() -> Bool { started && !stopped }
 
     private func drainFrame() {
         guard let burst = slot.takeBurst() else { return }
-        if model.high && burst.conflict { live.invalidatePrediction() }
+        if model.high && burst.conflict {
+            live.dispatch(.conflict(burst.evidence))
+        }
         observe(burst.frame)
     }
 
     private func observe(_ frame: RTFrame) {
         guard active(), latest.map({ frame.seq > $0.seq }) ?? true else { return }
         let previous = latest
-        latest = frame
-        model.preencode(frame)
+        let geometryChanged = context.vision.accept(frame)
         if model.high {
-            live.observe(frame, goal: goal, revision: version)
+            live.dispatch(.frame(frame,geometryChanged:geometryChanged))
             return
         }
         let changed = previous.map { frame.changed(from: $0) } ?? true

@@ -18,6 +18,15 @@ struct RTSessionExpiry {
     }
 }
 
+// The independent scorer sends only the monotonic deadline, never the
+// answer, click history or pixels. No timeout is imposed on normal tasks.
+private final class RTBoardDeadline: @unchecked Sendable {
+    private let mutex = NSLock()
+    private var value: Double?
+    func install(_ instant: Double) { mutex.withLock { value = instant } }
+    func read() -> Double? { mutex.withLock { value } }
+}
+
 @available(macOS 14, *)
 @MainActor final class RTProduct: NSObject {
     private let runtime: RTRuntime
@@ -28,16 +37,24 @@ struct RTSessionExpiry {
          environment: [String: String] = ProcessInfo.processInfo.environment,
          toolsEnabled: Bool, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false,
          gridOnly: Bool = false, grounding: Bool = false, workspace: [UInt32:Int32] = [:],
-         effort: RTModel.Effort = .high, spatial: RTModel.SpatialResolver? = nil,
+         effort: RTModel.Effort = .none, adapter: RTVisualAdapter? = nil,
+         deadline: @escaping @Sendable () -> Double? = { nil },
          emit: @escaping ([String: Any]) -> Void,
          confirm: @escaping (Int, Int) async -> Bool,
          drained: @escaping () -> Void = {}) {
         self.expiry = expiry
         let observer = optical ? RTOptical(pid: pid, windowID: windowID, displayID: displayID) : nil
-        runtime = RTRuntime(surface: RTSurface(pid: pid, windowID: windowID, displayID: displayID, onDemand: onDemand, gridOnly: gridOnly, grounding: grounding, workspace: workspace),
+        // Encoding is session-owned. The transport consumes prepared frames.
+        var inputSettings = environment
+        if toolsEnabled { inputSettings["MIMI_RT_POLICY"] = "full" }
+        if onDemand { inputSettings["MIMI_RT_PREENCODE"] = "0" }
+        let encoder = RTIngress(environment:inputSettings)
+        runtime = RTRuntime(surface: RTSurface(pid: pid, windowID: windowID, displayID: displayID, onDemand: onDemand, gridOnly: gridOnly, grounding: grounding, workspace: workspace, deadline:deadline),
                             model: RTModel(key: key, environment: environment, toolsEnabled: toolsEnabled,
-                                           onDemand: onDemand, desktop: displayID != nil, gridOnly: gridOnly, workspace: !workspace.isEmpty, effort: effort, spatial:spatial),
-                            goal: goal, emit: { event in
+                                           onDemand: onDemand, desktop: displayID != nil, gridOnly: gridOnly, workspace: !workspace.isEmpty, effort: effort,
+                                           tracking:adapter.map { ($0.id,$0.description) }, encoder:encoder),
+                            goal:goal, adapter:adapter, encoding:RTEncodingPort(offer:encoder.offer,cancel:encoder.cancel),
+                            deadline:deadline, emit: { event in
             observer?.ingest(event)
             if event["kind"] as? String == "stopped" { observer?.stop() }
             emit(event)
@@ -73,7 +90,7 @@ struct RTSessionExpiry {
     private static func write(_ event: [String: Any]) {
         let fields = event.merging(["at": CACurrentMediaTime()]) { original, _ in original }
         if fields["kind"] as? String == "stopped" {
-            exitStatus = ["done", "stop", "target_exited"].contains(fields["reason"] as? String ?? "") ? 0 : 1
+            exitStatus = ["done", "stop", "target_exited", "deadline"].contains(fields["reason"] as? String ?? "") ? 0 : 1
         }
         output.async {
             guard var data = try? JSONSerialization.data(withJSONObject: fields) else { exit(1) }
@@ -103,7 +120,7 @@ struct RTSessionExpiry {
         var values: [String: String] = [:]
         while let name = args.popFirst() {
             switch name {
-            case "--slq", "--grounding", "--realtime-native", "--key-stdin", "--key-lease", "--benchmark-grid", "--native-tools", "--on-demand":
+            case "--deadline-stdin", "--slq", "--grounding", "--realtime-native", "--key-stdin", "--key-lease", "--benchmark-grid", "--native-tools", "--on-demand":
                 guard flags.insert(name).inserted else { exit(2) }
             case "--pid", "--window", "--effort":
                 guard values[name] == nil, let value = args.popFirst() else { exit(2) }
@@ -138,27 +155,39 @@ struct RTSessionExpiry {
 
         let grounding = flags.contains("--grounding")
         guard !grounding || flags.contains("--native-tools") else { exit(2) }
-        var spatial: RTModel.SpatialResolver?
+        var adapter: RTVisualAdapter?
         if flags.contains("--slq") {
             guard grounding, !flags.contains("--on-demand"),
                   let target=RTDualTarget(pid:pid,windowID:id) else { exit(2) }
-            spatial = { frame, prior in target.resolve(frame,previous:prior) }
+            adapter = target.adapter
         }
+        let clock = RTBoardDeadline()
         let product = RTProduct(pid: pid, windowID: id, key: key,
-            goal: spatial != nil ? "Click each new blue target once. Use click_blue_target and let the host handle timing." : grounding
+            goal: adapter != nil ? "Continuously click each new blue target once. Register follow_target with trigger replacement. The host controls timing." : grounding
                 ? "Click the center of the bright blue square whenever it changes position. Only click inside the task window. The host handles timing."
                 : flags.contains("--native-tools")
                 ? "Click the center of the bright blue square in the 16x16 grid whenever it changes position. Use only mouse clicks inside the grid. The host handles timing."
                 : "Click the center of the single bright blue square on this 16 by 16 grid. Output a click in image pixel coordinates.",
             optical: false, expiry: expiry,
             toolsEnabled: flags.contains("--native-tools"), onDemand: flags.contains("--on-demand"),
-            gridOnly: true, grounding: grounding, effort: effort, spatial: spatial, emit: write,
+            gridOnly: true, grounding: grounding, effort: effort, adapter:adapter, deadline:{ clock.read() }, emit: write,
             confirm: { _, _ in !target.isTerminated }, drained: {
                 // Queue exit behind every event, including metrics delivered after stopped.
                 let status = exitStatus
                 output.async { exit(status) }
             })
         active = product
+        if flags.contains("--deadline-stdin") {
+            DispatchQueue.global(qos:.userInitiated).async {
+                guard let line=readLine(), let time=Double(line), time.isFinite else {
+                    DispatchQueue.main.async { product.stop("invalid_deadline") }
+                    return
+                }
+                clock.install(time)
+                let delay=max(0,time-CACurrentMediaTime())
+                DispatchQueue.main.asyncAfter(deadline:.now()+delay) { product.stop("deadline") }
+            }
+        }
         Task {
             while !target.isTerminated { try? await Task.sleep(for: .milliseconds(200)) }
             product.stop("target_exited")

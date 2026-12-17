@@ -1,7 +1,7 @@
 import AppKit
 
 @available(macOS 14, *)
-@MainActor final class RTControls: NSObject, NSWindowDelegate {
+@MainActor final class RTControls: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private static let shared = RTControls()
     static func present() {
         let c = shared
@@ -27,6 +27,11 @@ import AppKit
     private var effort: RTModel.Effort { RTModel.Effort.allCases[reasoning.indexOfSelectedItem] }
     private let settings = NSTextField(wrappingLabelWithString: " ")
     private let goal = NSTextField()
+    private let followButton = NSTextField()
+
+    func controlTextDidChange(_ notification: Notification) {
+        if let field = notification.object as? NSTextField, field === followButton { modeChanged() }
+    }
     private let speechButton = NSButton(title: "语音开始", target: nil, action: nil)
     private var optical: RTOptical?
     private let consent = NSButton(checkboxWithTitle: "", target: nil, action: nil)
@@ -164,11 +169,14 @@ import AppKit
         rememberChanged()
         profile.addItems(withTitles: ["启动默认", "快速 JPEG 544", "均衡 PNG 640", "精细 PNG 原尺寸"])
         reasoning.addItems(withTitles:["High · 高推理", "Low · 低推理", "None · 关闭推理"])
+        reasoning.selectItem(at:RTModel.Effort.allCases.firstIndex(of:.none)!)
         reasoning.target = self
         reasoning.action = #selector(profileChanged)
         profile.target = self
         profile.action = #selector(profileChanged)
         profileChanged()
+        followButton.placeholderString = "仅单窗口 · 持续点击的按钮全名（可选，每次出现点一次）"
+        followButton.delegate = self
         goal.placeholderString = "输入操作目标，或直接选择语音开始"
         picker.target = self
         picker.action = #selector(modeChanged)
@@ -186,12 +194,12 @@ import AppKit
             "可在所选窗口或整块显示器跨应用移动指针、点击、拖动、滚动、输入文字或按键。\n中文语音由本机 18766 端口识别，定稿后才操作，持续监听改口。\n操作不设次数或时长上限，直到完成、接管、授权失效或出错。\n工作空间模式允许在其他应用操作。菜单栏点人工接管或按 Esc 停止。其他模式手动输入即接管。恢复需重新授权并开始新会话。")
         let options = NSStackView(views: [remember, button("忘记", #selector(forget)), profile])
         let mode = NSStackView(views:[NSTextField(labelWithString:"推理强度"), reasoning])
-        let stack = NSStackView(views: [row, key, options, leaseInfo, goal, mode, note, settings, consent, actions, info, transcript])
+        let stack = NSStackView(views: [row, key, options, leaseInfo, goal, followButton, mode, note, settings, consent, actions, info, transcript])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
         stack.edgeInsets = NSEdgeInsets(top: 18, left: 18, bottom: 18, right: 18)
-        for view in [row, key, leaseInfo, goal, note, settings, info, transcript] as [NSView] {
+        for view in [row, key, leaseInfo, goal, followButton, note, settings, info, transcript] as [NSView] {
             view.widthAnchor.constraint(equalToConstant: 440).isActive = true
         }
         transcript.maximumNumberOfLines = 3
@@ -284,7 +292,11 @@ import AppKit
         let index = picker.indexOfSelectedItem - 1
         let desktop = targets.indices.contains(index) && targets[index].displayID != nil
         let scope = desktop && !targets[index].workspace.isEmpty ? "工作空间所选窗口画面并定向操作" : desktop ? "整块显示器画面并跨应用操作" : "所选窗口画面并仅在窗口内操作"
-        consent.title = "允许向 DeepSeek 上传" + scope + "，持续至任务结束"
+        followButton.isEnabled = !desktop
+        if desktop { followButton.stringValue = "" }
+        let follow = !followButton.stringValue.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+        consent.title = follow ? "允许上传窗口画面，按目标持续点击指定按钮，直至停止" :
+            "允许向 DeepSeek 上传" + scope + "，持续至任务结束"
         changed()
     }
 
@@ -355,6 +367,9 @@ import AppKit
         }
         let environment = sessionEnvironment
         let selectedEffort = effort
+        let label=followButton.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+        let adapter = label.isEmpty || target.displayID != nil ? nil :
+            RTNamedButton(pid:target.pid,title:label).adapter
         end("正在切换窗口", "replaced")
         let token = epoch
         receiptCount = 0
@@ -396,13 +411,15 @@ import AppKit
                 }
                 let session = RTProduct(pid: target.pid, windowID: target.id, key: secret, goal: text,
                     optical: false, expiry: expiry, environment: environment,
-                    toolsEnabled: true, displayID: target.displayID, workspace: target.workspace, effort: selectedEffort, emit: { [weak self] event in
+                    toolsEnabled: true, displayID: target.displayID, workspace: target.workspace, effort: selectedEffort, adapter:adapter, emit: { [weak self] event in
                         guard let self, self.epoch == token else { return }
                         let kind = event["kind"] as? String
                         if kind != "stopped" { self.optical?.ingest(event) }
                         switch kind {
                         case "waiting_for_frame":
                             self.status("等待画面变化或新指令")
+                        case "semantic_registered":
+                            self.status("持续追踪中")
                         case "request_started":
                             self.status("识别中")
                         case "receipt":
@@ -480,7 +497,7 @@ import AppKit
         let buttons = Set(titles(stack))
         precondition(buttons.isSuperset(of: ["工作空间…", "刷新", "忘记", "开始", "语音开始", "取消", "钥匙串记住 2 小时"]))
         precondition(c.profile.itemTitles == ["启动默认", "快速 JPEG 544", "均衡 PNG 640", "精细 PNG 原尺寸"])
-        precondition(c.effort == .high)
+        precondition(c.effort == .none)
         for (index, choice) in RTModel.Effort.allCases.enumerated() {
             c.reasoning.selectItem(at:index)
             c.consent.state = .on
