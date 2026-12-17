@@ -16,6 +16,8 @@ import Foundation
         "encode_start","encode_end","base64_end","preencode_hit","upload_end","first_token",
         "first_action_ready","parsed","stream_end","http_status","not_sent","invalid_stream",
         "stream_parse_failure","stream_trailer_failure","stream_missing_completion",
+        "tool_target_plan","tool_follow_target","tool_click","tool_done","tool_stop","tool_other",
+        "item_rejected","requested_none","recurring_required","output_mismatch",
         "reasoning_tokens","input_tokens","output_tokens","cached_tokens"
     ]
     private static let tags:Set<String> = ["kind","cause","op","reason","binding","trigger","condition","completion_source","source"]

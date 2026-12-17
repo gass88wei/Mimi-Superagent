@@ -155,7 +155,7 @@ private final class HeldResponse: URLProtocol {
         let port = RecordedSurface()
         let model = RTModel(key:"fixture",environment:[:],configuration:config,toolsEnabled:true,desktop:false,effort:.none)
         var events = [[String:Any]]()
-        let runner = RTRuntime(surface:port,model:model,goal:"Process new matching items until none remain",bindRule:{ predicate,source,box in
+        let runner = RTRuntime(surface:port,model:model,goal:"Keep clicking new matching items until none remain",bindRule:{ predicate,source,box in
             RTRegionBinding(rule:predicate,source:source,anchor:box,workspace:false)?.adapter(port)
         },emit:{events.append($0)},confirm:{_,_ in true})
         var requests = HeldResponse.requests.stream.makeAsyncIterator()

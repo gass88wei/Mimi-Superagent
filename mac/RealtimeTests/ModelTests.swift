@@ -386,6 +386,15 @@ extension ModelTests {
             for invalid in ["[0]","[1,1]","[3]","[true]"] {
                 precondition((try? RTToolStream.plan(id:"dag",arguments:graph.replacingOccurrences(of:"[1,2]",with:invalid))) == nil)
             }
+            let repeated = try other.makeRequest(goal:"持续点击符合条件的对象",width:8,height:4,base64:"AQ==")
+            let policy = try JSONSerialization.jsonObject(with:repeated.httpBody!) as! [String:Any]
+            let names = (policy["tools"] as! [[String:Any]]).compactMap { $0["name"] as? String }
+            precondition(Set(names) == ["target_plan","done","stop"])
+            precondition(!RTModel.recurring("不要持续点击") && RTModel.recurring("Keep clicking new items"))
+            let restricted = RTResponseItems()
+            restricted.plansEnabled = true
+            restricted.requireRecurring = true
+            precondition((try? restricted.receive(["output_index":0,"item":["type":"function_call","call_id":"x","name":"click","arguments":"{}"]])) == nil)
             let plans = RTResponseItems()
             let args = #"{"steps":[{"title":"Next","operation":"click","releaseOnDelivery":true},{"title":"Finish","operation":"verify"}]}"#
             let call = ["type":"function_call","name":"target_plan","call_id":"p","arguments":args]

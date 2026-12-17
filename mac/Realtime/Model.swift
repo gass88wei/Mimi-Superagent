@@ -73,11 +73,15 @@ final class RTResponseItems {
     var deliver: (([RTCommand]) throws -> Void)?
     var targetID: String?
     var plansEnabled = false
+    var requireRecurring = false
 
     private func decode(_ id: String,_ name: String,_ args: String) throws -> [RTCommand] {
+        if requireRecurring && !["target_plan","stop","done"].contains(name) { throw RTModelError.invalidAction }
         if name == "target_plan" {
             guard plansEnabled, targetID == nil else { throw RTModelError.invalidAction }
-            return try RTToolStream.plan(id:id, arguments:args)
+            let steps = try RTToolStream.plan(id:id, arguments:args)
+            guard !requireRecurring || steps.contains(where: { $0.rule?.recurring == true }) else { throw RTModelError.invalidAction }
+            return steps
         }
         if let targetID {
             if name == "follow_target" {
@@ -236,7 +240,11 @@ struct RTActionStream {
                 if let items {
                     switch kind {
                     case "response.output_item.done":
-                        try items.receive(event)
+                        if let item = event["item"] as? [String:Any], let name = item["name"] as? String {
+                            diagnostics["tool_" + (["target_plan","follow_target","click","done","stop"].contains(name) ? name : "other")] = 1
+                        }
+                        do { try items.receive(event) }
+                        catch { diagnostics["item_rejected"] = 1; throw error }
                         if !items.commands.isEmpty && diagnostics["first_action_ready"] == nil {
                             diagnostics["first_action_ready"] = CACurrentMediaTime()
                         }
@@ -847,6 +855,12 @@ final class RTModel: @unchecked Sendable {
         }
     }
 
+    // Constrain the action vocabulary only. The model must still supply the
+    // predicate and decide whether repetition is authorized and feasible.
+    static func recurring(_ goal:String) -> Bool {
+        goal.range(of:#"^\s*(?:(?:请|請)?(?:持续|持續|反复|反覆|重复|重複|一直|不断|不斷)(?:点击|點擊|单击|點按|点按)|(?:please\s+)?(?:keep\s+clicking|(?:repeatedly|continuously)\s+click)\b)"#,options:[.regularExpression,.caseInsensitive]) != nil
+    }
+
     private func highBody(goal: String, image: RTVisionImage, detail: String, observation: String?) throws -> Data {
         let scope = workspace ? "selected task windows only" : desktop ? "selected desktop" : "bound window"
         let prompt: String
@@ -943,11 +957,12 @@ final class RTModel: @unchecked Sendable {
         } else {
             input.append(["role":"user","content":parts])
         }
+        let recurring = tracking == nil && Self.recurring(goal)
         let body: [String:Any] = ["model":requestedModel, "stream":true, "reasoning":["effort":effort.rawValue],
             "input":input, "tool_choice":"required",
             "tools":tracking != nil ? tools.filter { ["follow_target","done","stop"].contains($0["name"] as? String ?? "") }
-                : (tools + [RTToolStream.planTool]),
-            "instructions":prompt]
+                : ((recurring ? tools.filter { ["done","stop"].contains($0["name"] as? String ?? "") } : tools) + [RTToolStream.planTool]),
+            "instructions":prompt + (recurring ? "\nOnly an explicitly authorized recurring visual rule can act. If ambiguous or unsupported, use stop. No one-shot fallback." : "")]
         return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys,.withoutEscapingSlashes])
     }
 
@@ -1008,6 +1023,9 @@ final class RTModel: @unchecked Sendable {
         let items = high ? RTResponseItems() : nil
         items?.targetID = tracking?.id
         items?.plansEnabled = tracking == nil
+        items?.requireRecurring = tracking == nil && Self.recurring(goal)
+        times["recurring_required"] = items?.requireRecurring == true ? 1 : 0
+        times["requested_none"] = effort == .none ? 1 : 0
         items?.deliver = { batch in
             let commands = try mapped(batch)
             deliver?(commands)

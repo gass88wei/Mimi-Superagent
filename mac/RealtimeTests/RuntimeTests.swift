@@ -283,7 +283,7 @@ struct RTDecision: Sendable {
 
     static func races() async throws {
         let click = RTCommand(op:"click", x:5, y:5, callID:"first")
-        for mode in ["abandon", "partial", "revert", "burst", "revision", "focus", "late", "error"] {
+        for mode in ["no_change", "abandon", "partial", "revert", "burst", "revision", "focus", "late", "error"] {
             let s = RTSurface(), m = RTModel()
             m.high = true
             var events = [[String:Any]]()
@@ -363,10 +363,17 @@ struct RTDecision: Sendable {
                 s.callbacks[0](true,down)
                 await until { seen("stale") }
                 precondition(s.posts == [1])
-            default:
+            case "no_change":
+                m.finish(request:1)
                 s.callbacks[0](true,down)
                 await until { m.prefixes == [1] }
+                s.frame(RTFrame(seq:2,scene:1))
+                await until { m.offered.last == 2 }
                 precondition(m.calls == [1])
+                s.frame(RTFrame(seq:3,scene:2))
+                await until { m.calls == [1,3] }
+                precondition(m.prefixes == [1])
+            default: fatalError("unknown case")
             }
             runtime.stop("manual")
         }

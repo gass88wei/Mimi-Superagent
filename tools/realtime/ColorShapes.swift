@@ -120,8 +120,8 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
 
     emit(why, ["hits": hits, "misses": misses, "turn": turn, "deadline": deadline])
     if why == "complete" {
-      drawTile(-1)
-      DispatchQueue.main.asyncAfter(deadline: .now() + 3) { NSApp.terminate(nil) }
+      window?.orderOut(nil)
+      NSApp.terminate(nil)
     } else {
       NSApp.terminate(nil)
     }

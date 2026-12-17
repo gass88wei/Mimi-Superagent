@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 @available(macOS 14, *)
 @MainActor final class RTControls: NSObject, NSWindowDelegate, NSTextFieldDelegate {
@@ -28,6 +29,7 @@ import AppKit
     private var effort: RTModel.Effort { RTModel.Effort.allCases[reasoning.indexOfSelectedItem] }
     private let settings = NSTextField(wrappingLabelWithString: " ")
     private let goal = NSTextField()
+    private let duration = NSTextField()
     private let followButton = NSTextField()
 
     func controlTextDidChange(_ notification: Notification) {
@@ -214,6 +216,7 @@ import AppKit
         profileChanged()
         followButton.placeholderString = "仅单窗口 · 持续点击的按钮全名（可选，每次出现点一次）"
         followButton.delegate = self
+        duration.placeholderString = "可选执行时长（秒，从会话启动起，留空不限）"
         goal.placeholderString = "输入操作目标，或直接选择语音开始"
         picker.target = self
         picker.action = #selector(modeChanged)
@@ -231,12 +234,12 @@ import AppKit
             "可在所选窗口或整块显示器跨应用移动指针、点击、拖动、滚动、输入文字或按键。\n中文语音由本机 18766 端口识别，定稿后才操作，持续监听改口。\n操作不设次数或时长上限，直到完成、接管、授权失效或出错。\n工作空间模式允许在其他应用操作。菜单栏点人工接管或按 Esc 停止。其他模式手动输入即接管。恢复需重新授权并开始新会话。")
         let options = NSStackView(views: [remember, keep, button("应用于已有密钥", #selector(retainExisting)), button("忘记", #selector(forget))])
         let mode = NSStackView(views:[profile, NSTextField(labelWithString:"推理强度"), reasoning])
-        let stack = NSStackView(views: [row, key, options, leaseInfo, goal, followButton, mode, note, settings, consent, actions, info, transcript])
+        let stack = NSStackView(views: [row, key, options, leaseInfo, goal, duration, followButton, mode, note, settings, consent, actions, info, transcript])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
         stack.edgeInsets = NSEdgeInsets(top: 18, left: 18, bottom: 18, right: 18)
-        for view in [row, key, leaseInfo, goal, followButton, note, settings, info, transcript] as [NSView] {
+        for view in [row, key, leaseInfo, goal, duration, followButton, note, settings, info, transcript] as [NSView] {
             view.widthAnchor.constraint(equalToConstant: 440).isActive = true
         }
         transcript.maximumNumberOfLines = 3
@@ -398,6 +401,12 @@ import AppKit
             status("窗口已变化，请重新选择。")
             return
         }
+        let raw = duration.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+        let seconds = Double(raw)
+        guard raw.isEmpty || seconds.map({ $0.isFinite && $0 > 0 }) == true else {
+            status("执行时长必须为正数")
+            return
+        }
         guard let (secret, expiry) = sessionKey() else {
             status("请检查密钥或钥匙串状态。")
             return
@@ -448,9 +457,10 @@ import AppKit
                     self.show()
                     return
                 }
+                let cutoff = seconds.map { CACurrentMediaTime() + $0 }
                 let session = RTProduct(pid: target.pid, windowID: target.id, key: secret, goal: text,
                     optical: false, expiry: expiry, environment: environment,
-                    toolsEnabled: true, displayID: target.displayID, workspace: target.workspace, effort: selectedEffort, adapter:adapter, emit: { [weak self] event in
+                    toolsEnabled: true, displayID: target.displayID, workspace: target.workspace, effort: selectedEffort, adapter:adapter, deadline:{ cutoff }, emit: { [weak self] event in
                         audit.record(event)
                         guard let self, self.epoch == token else { return }
                         let kind = event["kind"] as? String
@@ -496,6 +506,11 @@ import AppKit
                         return !speech || self.spokenFinal
                     })
                 self.product = session
+                if let cutoff {
+                    DispatchQueue.main.asyncAfter(deadline:.now() + max(0,cutoff-CACurrentMediaTime())) { [weak session] in
+                        session?.stop("deadline")
+                    }
+                }
                 self.status(speech ? "连接语音" : "识别中")
                 try await session.start()
                 guard self.epoch == token else { session.stop("stale"); return }

@@ -33,6 +33,7 @@ extension RuntimeTests {
             await until { surface.posts.count == 2 }
             precondition(Set(surface.postedWindows.compactMap { $0 }) == [11,12])
             let down = CACurrentMediaTime()
+            await until { CACurrentMediaTime() > down }
             surface.frame(RTFrame(seq:2,scene:2))
             await until { runtime.context.vision.current?.seq == 2 }
             precondition(surface.posts.count == 2)
@@ -70,6 +71,7 @@ extension RuntimeTests {
                         RTCommand(op:"target_plan",text:"Close",callID:"p",dispatch:"verify")],request:1)
             await until { surface.posts == [1] }
             let down = CACurrentMediaTime()
+            await until { CACurrentMediaTime() > down }
             surface.frame(RTFrame(seq:2,scene:2))
             await until { runtime.context.vision.current?.seq == 2 }
             surface.callbacks[0](true,down)

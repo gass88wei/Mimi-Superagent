@@ -1091,6 +1091,10 @@ import QuartzCore
             park(turn, on: turn.terminal == "stop" ? frame : turn.source)
             return
         }
+        // Receipt and completed SSE can both precede the next visible frame.
+        // Keep the reconciled turn parked on its input until causal evidence.
+        if let last = turn.last, ["click","doubleClick","rightClick"].contains(last.command.op),
+           !last.changed(frame) { return }
         turn.cancel()
         decisionReason = "next_action"
         launch(frame)

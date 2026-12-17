@@ -800,6 +800,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
                       index > 0 || Self.accepts(c, source:source, latest:current)
                 else { return nil }
                 let stamp = CACurrentMediaTime()
+                if let cutoff = self.deadline(), stamp >= cutoff { return nil }
                 send(event)
                 last = p
                 return stamp
@@ -866,6 +867,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
             guard keyboard, latest.binding == source.binding, latest.seq >= source.seq,
               latest.width == source.width, latest.height == source.height else { return false }
           }
+          if let cutoff = self.deadline(), CACurrentMediaTime() >= cutoff { return false }
           if index == 0 { first = CACurrentMediaTime() }
           for event in packet {
             event.setIntegerValueField(.eventSourceUserData, value: self.marker)
