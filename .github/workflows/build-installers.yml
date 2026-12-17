@@ -150,6 +150,9 @@ jobs:
           BUNDLED_PY="$SOURCE/python/bin/python3"
           KERNEL_ARCHIVE="$SOURCE/kernel/hermes-agent.tar.gz"
 
+          umask 077
+          mkdir -p "$MIMI_HOME"
+
           if [ ! -x "$BUNDLED_PY" ]; then
             echo "包内缺少 Python 运行时：$BUNDLED_PY" >&2
             exit 1
