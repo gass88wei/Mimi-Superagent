@@ -21,6 +21,8 @@ jobs:
           persist-credentials: false
 
       - name: Build self-contained Linux web package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           VERSION="0.1.18-1811"
@@ -28,7 +30,7 @@ jobs:
           STAGE="$RUNNER_TEMP/$PKG"
           DIST="$RUNNER_TEMP/dist-linux-web"
           PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-x86_64-unknown-linux-gnu-install_only.tar.gz"
-          KERNEL_URL="https://codeload.github.com/NousResearch/hermes-agent/tar.gz/c07501ec411b5364e5b12b7258c25a6a4c758545"
+          KERNEL_URL="https://api.github.com/repos/NousResearch/hermes-agent/tarball/c07501ec411b5364e5b12b7258c25a6a4c758545"
           KERNEL_SHA="400f709e740521c52f78c5af8e1360016319b0d74d633ff7c70fddc473831ba2"
           mkdir -p "$STAGE/kernel" "$DIST"
 
@@ -41,13 +43,16 @@ jobs:
             "$STAGE/"
 
           echo "== 2. 内置独立 Python 运行时 =="
-          curl -fsSL "$PY_URL" -o "$RUNNER_TEMP/python.tar.gz"
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$PY_URL" -o "$RUNNER_TEMP/python.tar.gz"
           tar -xzf "$RUNNER_TEMP/python.tar.gz" -C "$STAGE"
           "$STAGE/python/bin/python3" --version
           "$STAGE/python/bin/python3" -m pip --version
 
           echo "== 3. 内置固定内核归档 =="
-          curl -fsSL "$KERNEL_URL" -o "$STAGE/kernel/hermes-agent.tar.gz"
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$KERNEL_URL" -o "$STAGE/kernel/hermes-agent.tar.gz"
           echo "$KERNEL_SHA  $STAGE/kernel/hermes-agent.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/kernel-src"
           tar -xzf "$STAGE/kernel/hermes-agent.tar.gz" -C "$RUNNER_TEMP/kernel-src"
