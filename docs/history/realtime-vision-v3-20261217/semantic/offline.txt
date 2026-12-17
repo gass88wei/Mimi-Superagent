@@ -1,0 +1,62 @@
+30ca9bd5766c2a95def2a441ab8377fe3be9503d
+macOS 27.2 arm64, Swift 6.4.2 (Swift 5 language mode)
+
+$ bash mac/RealtimeTests/run.sh
+Testing ToolCalls
+RTToolStream offline PASS
+Testing Frame
+FrameTests PASS
+Testing Model
+Model parser and network report PASS
+Offline URLSession transport PASS
+High Responses offline PASS
+Testing Runtime
+Independent roots, cross-window routing and two-parent join PASS
+Dynamic plan, both feedback orders, no-click verification and completion PASS
+Persistent tasks PASS: 43 local posts / 1 semantic request, held trailer, feedback first, revision, geometry
+Movement, disappearance, scoped redecision, explicit outcome and late L1 PASS
+Desktop independent dispatch, controlled cross-turn handoff and fallback PASS
+Cancellation, focus, partial input, stale successor, silent miss and late L1 PASS
+Independent scheduler cases PASS
+High scheduling offline PASS
+RuntimeTests PASS
+Testing Pipeline
+Translated visual binding, duplicates, disappearance and window fence PASS
+Unrelated change, explicit condition, occlusion, unreachable edges, texture and nested regions PASS
+Fixture SSE -> predicates -> actual pixels -> S/L/Q -> recorded input: 3 posts, 1 request; ambiguity, movement, completion and equivalent-pair selection PASS
+Workspace SSE to visual plan to recorded input PASS
+Pipeline PASS: recorded input and transport gates verified
+Testing Voice
+Voice offline PASS
+Testing KeyLease
+Keychain policy, single read and expiry (memory store) PASS
+Testing Ingress
+Ingress tests passed
+Testing Controls
+ControlsTests PASS
+exit 0
+Warnings: SecKeychainOpen deprecated. No interactive Keychain tests.
+
+$ python -m unittest discover -s tools/realtime -t . -p 'test_*.py'
+........................................................
+----------------------------------------------------------------------
+Ran 56 tests in 4.295s
+
+OK
+exit 0 (Python 3.12; backend, repository and local VIP5 packages on PYTHONPATH)
+
+$ python -m tools.realtime.pipeline_probe --runs 2 --paired-tail-ms 200
+Translated visual binding, duplicates, disappearance and window fence PASS
+{"run": 1, "transport": "loopback", "marked": false, "tail_ms": 200, "early_grants": 0, "independent_inputs_before_parent_completion": 0, "admitted_during_l1": 0, "successor_sends_before_l1": 1, "successor_sends_before_completion": 1, "successor_sends_before_both": 1, "successor_dispatches_before_both": 1, "successor_responses_before_both": 1, "missing_upload_evidence": 0, "missing_completion_evidence": 0, "lookahead_attempts": 1, "violations": [], "overlap": "OBSERVED", "parent_receipt_to_next_input_ms": 201.85395830776542, "next_input_before_parent_completion_ms": -0.41849998524412513}
+Translated visual binding, duplicates, disappearance and window fence PASS
+{"run": 1, "transport": "loopback", "marked": true, "tail_ms": 200, "early_grants": 1, "independent_inputs_before_parent_completion": 1, "admitted_during_l1": 0, "successor_sends_before_l1": 1, "successor_sends_before_completion": 1, "successor_sends_before_both": 1, "successor_dispatches_before_both": 1, "successor_responses_before_both": 1, "missing_upload_evidence": 0, "missing_completion_evidence": 0, "lookahead_attempts": 1, "violations": [], "overlap": "OBSERVED", "parent_receipt_to_next_input_ms": 0.12041663285344839, "next_input_before_parent_completion_ms": 201.33741665631533}
+Translated visual binding, duplicates, disappearance and window fence PASS
+{"run": 2, "transport": "loopback", "marked": true, "tail_ms": 200, "early_grants": 1, "independent_inputs_before_parent_completion": 1, "admitted_during_l1": 0, "successor_sends_before_l1": 1, "successor_sends_before_completion": 1, "successor_sends_before_both": 1, "successor_dispatches_before_both": 1, "successor_responses_before_both": 1, "missing_upload_evidence": 0, "missing_completion_evidence": 0, "lookahead_attempts": 1, "violations": [], "overlap": "OBSERVED", "parent_receipt_to_next_input_ms": 0.1530416775494814, "next_input_before_parent_completion_ms": 201.30199997220188}
+Translated visual binding, duplicates, disappearance and window fence PASS
+{"run": 2, "transport": "loopback", "marked": false, "tail_ms": 200, "early_grants": 0, "independent_inputs_before_parent_completion": 0, "admitted_during_l1": 0, "successor_sends_before_l1": 1, "successor_sends_before_completion": 1, "successor_sends_before_both": 1, "successor_dispatches_before_both": 1, "successor_responses_before_both": 1, "missing_upload_evidence": 0, "missing_completion_evidence": 0, "lookahead_attempts": 1, "violations": [], "overlap": "OBSERVED", "parent_receipt_to_next_input_ms": 201.77145837806165, "next_input_before_parent_completion_ms": -0.352583359926939}
+exit 0 (local HTTP fixture, High, no provider)
+
+$ sh mac/build.sh <fresh_directory>
+$ codesign --verify --strict <fresh_directory>/Mimi.app
+exit 0 (local ad-hoc signature)
+Mimi executable SHA-256 502205200a8a3d6d53724ed67306232bc739ba0e74966138f5b6dcca602ac8ed
