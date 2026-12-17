@@ -941,7 +941,9 @@ def early_stop(board, runtime):
                   if r["kind"] == "visible" and r["turn"] == 1), None)
     if len(stops) == 1 and start is not None:
         stop = stops[0]
-        if stop["reason"] == "deadline" and stop["at"] >= start + 60:
+        # A rejected post can race the timer. Let the board report its own
+        # final count, retaining the runtime failure separately below.
+        if stop["reason"] in {"deadline", "post_failed"} and stop["at"] >= start + 60:
             return stop
         if (stop["reason"] in {"feedback_unknown", "model_failed", "invalid_stream", "provider_failed", "transport_failed", "done"}
                 and start <= stop["at"] < start + 60):
@@ -1100,6 +1102,9 @@ async def trial(key, app, target, folder, seed, overrides=None, *, key_lease=Fal
                 result.update(status="FAIL", error="runtime ended early " + reason,
                               reason=reason, active_seconds=stop["at"] - (board[-1]["deadline"] - 60))
                 return result
+            if stop is not None and reason == "post_failed":
+                result.update(status="FAIL", error="post failed at scoring boundary",
+                              reason=reason, stop_after_deadline_ms=1000*(stop["at"]-board[-1]["deadline"]))
             if dual60:
                 counts = result["persistent"]
                 if not any(r["kind"] == "semantic_registered" for r in runtime) or not counts["local_ok"]:

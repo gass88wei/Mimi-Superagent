@@ -32,6 +32,14 @@ ROWS = [
 
 
 class Trials(unittest.IsolatedAsyncioTestCase):
+    def test_stop_race_waits_for_board_only_after_cutoff(self):
+        from .native_trials import early_stop, RoundFailure
+        stopped = dict(kind="stopped", reason="post_failed", at=63.006)
+        self.assertEqual(early_stop(BOARD[:-1], [stopped]), stopped)
+        self.assertIsNone(early_stop(BOARD[:-1], [dict(stopped, at=62.99)]))
+        with self.assertRaises(RoundFailure):
+            early_stop(BOARD[:-1], [dict(stopped, reason="takeover")])
+
     async def test_high_pairs(self):
         from .native_trials import compare
         with patch(__package__ + ".native_trials.run_trials", new_callable=AsyncMock) as run:
