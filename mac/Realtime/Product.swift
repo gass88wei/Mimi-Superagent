@@ -54,6 +54,11 @@ struct RTSessionExpiry {
                                 let window = surface.desktop ? frame.windowAt(x:center.x,y:center.y) : nil
                                 guard !surface.desktop || (window != nil && !workspace.isEmpty) else { return nil }
                                 return RTVisualBinding.make(source:frame,box:box,surface:surface,window:window)
+                            },
+                            bindRule: { [weak surface] rule, frame, anchor in
+                                guard let surface else { return nil }
+                                return RTRegionBinding(rule:rule,source:frame,anchor:anchor,
+                                    workspace:!workspace.isEmpty)?.adapter(surface)
                             }, encoding:RTEncodingPort(offer:encoder.offer,cancel:encoder.cancel),
                             deadline:deadline, emit: { event in
             observer?.ingest(event)

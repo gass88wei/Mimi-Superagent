@@ -23,6 +23,7 @@ extension RuntimeTests {
             let nodes = [[1,2],[],[]].enumerated().map { i,parents -> RTCommand in
                 var c = RTCommand(op:"target_plan",text:"control",callID:"g",dispatch:"click")
                 c.after = parents
+                c.releaseOnDelivery = i != 0
                 c.box = [10+i,1,15+i,7]
                 return c
             }
@@ -64,8 +65,8 @@ extension RuntimeTests {
             try await runtime.start()
             surface.frame(RTFrame(seq:1,scene:1))
             await until { model.calls == [1] }
-            model.emit([RTCommand(op:"target_plan",text:"Open",callID:"p",dispatch:"doubleClick"),
-                        RTCommand(op:"target_plan",text:"Apply",callID:"p",dispatch:"click"),
+            model.emit([RTCommand(op:"target_plan",text:"Open",callID:"p",dispatch:"doubleClick",releaseOnDelivery:true),
+                        RTCommand(op:"target_plan",text:"Apply",callID:"p",dispatch:"click",releaseOnDelivery:true),
                         RTCommand(op:"target_plan",text:"Close",callID:"p",dispatch:"verify")],request:1)
             await until { surface.posts == [1] }
             let down = CACurrentMediaTime()
@@ -234,7 +235,7 @@ extension RuntimeTests {
         }
         print("Movement, disappearance, scoped redecision, explicit outcome and late L1 PASS")
 
-        for mode in ["correction", "takeover", "deadline", "conflict"] {
+        for mode in ["correction", "takeover", "deadline", "conflict", "deny", "lateDeny"] {
             let u = RTSurface()
             let v = RTModel()
             v.high = true
@@ -254,6 +255,9 @@ extension RuntimeTests {
             let old = approval!
             approval = nil
             switch mode {
+            case "lateDeny":
+                u.frame(RTFrame(seq:2,scene:20,space:1))
+                await until { v.calls.count == 2 }
             case "correction": run.updateIntent("different", final: true)
             case "takeover":
                 u.takeover("takeover")
@@ -261,8 +265,22 @@ extension RuntimeTests {
             case "deadline": cutoff = CACurrentMediaTime() - 1
             default: u.frame(RTFrame(seq: 2, scene: 16))
             }
-            old.resume(returning: true)
-            if mode == "conflict" {
+            if mode == "deny" {
+                await until { run.context.vision.registry.analyzed?.seq == 2 }
+                precondition(approval == nil)
+            }
+            old.resume(returning: mode != "deny" && mode != "lateDeny")
+            if mode == "lateDeny" {
+                v.emit([follow],request:2)
+                await until { approval != nil }
+                precondition(stopped == nil && u.posts.isEmpty)
+                approval?.resume(returning:false)
+                await until { stopped == "declined" }
+            }
+            if mode == "deny" {
+                await until { stopped == "declined" }
+                precondition(u.posts.isEmpty && approval == nil)
+            } else if mode == "conflict" {
                 await until { approval != nil }
                 approval?.resume(returning: true)
                 await until { u.posts == [2] }

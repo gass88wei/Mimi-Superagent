@@ -8,6 +8,7 @@ struct RTFrame: @unchecked Sendable {
     let scene: Int
     var outside = 0
     var space = 0
+    var windowLayers: [(UInt32,CGRect)] { [] }
     func sameGeometry(as old: Self) -> Bool { space == old.space }
     func changedRegion(from old: Self) -> CGRect? {
         changed(from:old) ? CGRect(x:0,y:0,width:width,height:height) : nil
@@ -26,6 +27,10 @@ struct RTCommand: Sendable, Equatable {
     var dispatch: String? = nil
     var after: [Int]? = nil
     var box: [Int]? = nil
+    var rule: RTVisualRule? = nil
+    var finishOnCondition = false
+    var expected: RTVisualRule? = nil
+    var releaseOnDelivery = false
     var independentClick: Bool {
         op == "click" && modifiers.isEmpty && (dispatch == "independent" || dispatch == "independent_last")
     }

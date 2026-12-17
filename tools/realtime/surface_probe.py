@@ -103,7 +103,7 @@ def main():
         binary = Path(tmp) / "SurfaceProbe"
         subprocess.run(["swiftc", "-module-cache-path", str(Path(tmp) / "cache"),
                         "-swift-version", "5", "-target", "arm64-apple-macosx14.0",
-                        "-O", "-D", "MIMI_REALTIME", "mac/Realtime/ToolCalls.swift",
+                        "-O", "-D", "MIMI_REALTIME", "mac/Realtime/Intent.swift", "mac/Realtime/ToolCalls.swift",
                         "mac/Realtime/Surface.swift",
                         "mac/RealtimeTests/SurfaceProbe.swift", "-o", binary],
                        cwd=root, check=True)

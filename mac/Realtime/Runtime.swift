@@ -80,6 +80,7 @@ final class RTFrameSlot: @unchecked Sendable {
 @MainActor protocol RTInputSurface: AnyObject {
     var canPipelineClicks: Bool { get }
     var desktop: Bool { get }
+    func observesLayers(_ frame:RTFrame) -> Bool
     func clickScope(_ command: RTCommand, source: RTFrame) -> UInt32?
     func start(onFrame: @escaping (RTFrame) -> Void, onStop: @escaping (String) -> Void) async throws
     func invalidatePending()
@@ -90,6 +91,11 @@ final class RTFrameSlot: @unchecked Sendable {
     func post(x: Int, y: Int, source: RTFrame, completion: @escaping (Bool,Double) -> Void) throws
     func cancel()
     func stop()
+}
+
+@available(macOS 14, *)
+extension RTInputSurface {
+    func observesLayers(_ frame:RTFrame) -> Bool { frame.windowLayers.isEmpty }
 }
 
 @available(macOS 14, *)
@@ -167,7 +173,8 @@ extension RTSurface: RTInputSurface {}
 
     init(surface: any RTInputSurface, model: RTModel, goal: String,
          adapter: RTVisualAdapter? = nil, bind: ((String) -> RTVisualAdapter?)? = nil,
-         bindVisual: ((RTFrame,[Int]) -> RTVisualAdapter?)? = nil, encoding: RTEncodingPort? = nil, deadline: @escaping () -> Double? = { nil },
+         bindVisual: ((RTFrame,[Int]) -> RTVisualAdapter?)? = nil,
+         bindRule: ((RTVisualRule,RTFrame,[Int]?) -> RTVisualAdapter?)? = nil, encoding: RTEncodingPort? = nil, deadline: @escaping () -> Double? = { nil },
          emit: @escaping ([String: Any]) -> Void,
          confirm: @escaping (Int, Int) async -> Bool,
          waitForFeedback: Bool = true, drained: @escaping () -> Void = {}) {
@@ -180,6 +187,7 @@ extension RTSurface: RTInputSurface {}
             encoding:encoding ?? RTEncodingPort(offer:{ frame in model.preencode(frame) }, cancel:{}))
         self.context.bind = bind
         self.context.bindVisual = bindVisual
+        self.context.bindRule = bindRule
         self.emit = emit
         self.confirm = confirm
     }
@@ -323,7 +331,7 @@ extension RTSurface: RTInputSurface {}
         guard !stopped else { return }
         stopped = true
         context.completed = reason == "done"
-        if context.completed { record(["kind":"task_completed","source":"model","at":CACurrentMediaTime()]) }
+        if context.completed { record(["kind":"task_completed","source":context.completionSource,"at":CACurrentMediaTime()]) }
         slot.close()
         surface.cancel()
         if model.high {
@@ -342,7 +350,7 @@ extension RTSurface: RTInputSurface {}
                    action.version, id: action.request, action: action.id)
         }
         actions.removeAll()
-        record(["kind": "stopped", "reason": reason, "feedback_observed": observedCount,
+        record(["kind": "stopped", "reason": reason, "completion_source":context.completed ? context.completionSource : "none", "feedback_observed": observedCount,
                 "feedback_unknown": unknownCount, "at": CACurrentMediaTime()])
         if reports.isEmpty && (!model.high || !live.hasPendingInput) { finishDrain() }
         else {

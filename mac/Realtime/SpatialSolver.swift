@@ -42,6 +42,7 @@ enum RTSpatialSolver {
         let origin: CGPoint   // top left of this crop in the window
         let scale: Double     // mask pixels per point
         let pixels: Data      // row major, one byte per pixel, zero = background
+        var labels: Data? = nil // optional component membership, 0 or 1, on foreground pixels
 
         func contains(_ p: CGPoint) -> Bool {
             let x = (p.x - origin.x) * scale, y = (p.y - origin.y) * scale
@@ -74,10 +75,19 @@ enum RTSpatialSolver {
         let count = regions == nil ? 1 : 2
         let a = regions?.a.center ?? .zero, b = regions?.b.center ?? .zero
         let dx = b.x - a.x, dy = b.y - a.y
-        let sep = hypot(dx,dy)
+        let separation = hypot(dx,dy)
+        let sep = separation == 0 && mask.labels != nil ? Double(max(w,h))/scale : separation
+        if let labels = mask.labels {
+            guard regions != nil, labels.count == w*h, labels.allSatisfy({ $0 < 2 }) else { return nil }
+        }
         guard regions == nil || (sep > 0 && sep.isFinite) else { return nil }
         func side(_ point: CGPoint) -> Int {
             if regions == nil { return 0 }
+            if let labels = mask.labels {
+                let x = Int((point.x-mask.origin.x)*scale)
+                let y = Int((point.y-mask.origin.y)*scale)
+                return Int(labels[labels.startIndex+y*w+x])
+            }
             return (point.x - (a.x+b.x)/2)*dx + (point.y - (a.y+b.y)/2)*dy >= 0 ? 1 : 0
         }
         func local(_ x: Int, _ y: Int) -> CGPoint {

@@ -20,7 +20,8 @@ import AppKit
                                  backing: .buffered, defer: false)
     private let picker = NSPopUpButton()
     private let key = NSSecureTextField()
-    private let remember = NSButton(checkboxWithTitle: "钥匙串记住 2 小时", target: nil, action: nil)
+    private let remember = NSButton(checkboxWithTitle: "复用钥匙串", target: nil, action: nil)
+    private let keep = NSButton(checkboxWithTitle: "保存至忘记", target: nil, action: nil)
     private let leaseInfo = NSTextField(wrappingLabelWithString: " ")
     private let profile = NSPopUpButton()
     private let reasoning = NSPopUpButton()
@@ -43,6 +44,14 @@ import AppKit
     private var voice: RTVoice?
     private var launch: Task<Void, Never>?
     private var epoch = 0
+    private var audit = RTSessionAudit()
+    @objc private func exportAudit() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "mimi-events.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try audit.data().write(to:url,options:.atomic) }
+        catch { status("诊断导出失败") }
+    }
     private var receiptCount = 0
     private var feedbackCount = 0
     private var spokenFinal = false
@@ -84,11 +93,30 @@ import AppKit
 
     @objc private func rememberChanged() {
         key.placeholderString = remember.state == .on ? "API 密钥（留空复用有效密钥）" : "API 密钥（仅本次使用）"
+        keep.isEnabled = remember.state == .on
         leaseInfo.stringValue = remember.state == .on
-            ? "已保存的密钥复用不续期，授权到期将停止操作。仅本次使用可取消勾选。"
+            ? (keep.state == .on ? "新输入保存至忘记。留空沿用原期限，修改需点「应用于已有密钥」。" : "新输入只保存两小时。留空沿用原期限，修改需点「应用于已有密钥」。")
             : "本次不读写钥匙串。已有密钥可用「忘记」删除。"
         updateExpiry()
         changed()
+    }
+
+    @objc private func retainExisting() {
+        changed()
+        guard remember.state == .on, key.stringValue.isEmpty else {
+            leaseInfo.stringValue = "请勾选复用钥匙串并留空输入框。"
+            return
+        }
+        do {
+            guard try RTKeyLease.shared.retainExisting(untilForgotten:keep.state == .on) else {
+                leaseInfo.stringValue = "没有可保留的有效密钥。"
+                return
+            }
+            knownExpiry = nil
+            leaseInfo.stringValue = keep.state == .on ? "现有密钥已保存至忘记。" : "现有密钥按两小时策略保存，原有限时租约不续期。"
+        } catch {
+            leaseInfo.stringValue = "钥匙串访问失败，未更改保存方式。"
+        }
     }
 
     @objc private func forget() {
@@ -106,29 +134,31 @@ import AppKit
     private func sessionKey() -> (String, RTSessionExpiry?)? {
         let entered = key.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !entered.contains(where: { $0.isWhitespace }) else { return nil }
-        guard remember.state == .on else { return entered.isEmpty ? nil : (entered, nil) }
+        guard remember.state == .on else {
+            key.stringValue = ""
+            return entered.isEmpty ? nil : (entered, nil)
+        }
         let lease = RTKeyLease.shared
         do {
-            let value: String
-            let date: Date
+            let entry: RTKeyLease.Entry
             if entered.isEmpty {
-                guard let original = lease.expiresAt, let saved = try lease.load(),
-                      lease.expiresAt == original, !saved.isEmpty,
-                      !saved.contains(where: { $0.isWhitespace }) else {
+                guard let existing = try lease.current() else {
                     knownExpiry = nil
-                    leaseInfo.stringValue = "没有有效密钥或已过期，请重新输入。"
+                    leaseInfo.stringValue = "未找到有效密钥。"
                     return nil
                 }
-                date = original
-                value = saved
+                entry = existing
             } else {
-                try lease.save(entered)
-                guard let savedUntil = lease.expiresAt else { throw POSIXError(.EINVAL) }
-                date = savedUntil
-                value = entered
+                entry = try lease.save(entered, untilForgotten:keep.state == .on)
+                key.stringValue = ""
             }
-            trackExpiry(date)
-            return (value, RTSessionExpiry(date))
+            if let date = entry.expiry {
+                trackExpiry(date)
+                return (entry.key, RTSessionExpiry(date))
+            }
+            knownExpiry = nil
+            leaseInfo.stringValue = "已使用本机钥匙串，保存至忘记。"
+            return (entry.key,nil)
         } catch {
             leaseInfo.stringValue = "钥匙串访问失败。可取消勾选并输入一次性密钥。"
             return nil
@@ -163,6 +193,9 @@ import AppKit
         panel.isReleasedWhenClosed = false
         panel.isRestorable = false
         panel.delegate = self
+        keep.state = .on
+        keep.target = self
+        keep.action = #selector(rememberChanged)
         remember.state = .on
         remember.target = self
         remember.action = #selector(rememberChanged)
@@ -189,11 +222,11 @@ import AppKit
         speechButton.action = #selector(startVoice)
         modeChanged()
         let actions = NSStackView(views: [button("开始", #selector(startText)),
-            speechButton, button("取消", #selector(cancel))])
+            speechButton, button("取消", #selector(cancel)), button("导出诊断", #selector(exportAudit))])
         let note = NSTextField(wrappingLabelWithString:
             "可在所选窗口或整块显示器跨应用移动指针、点击、拖动、滚动、输入文字或按键。\n中文语音由本机 18766 端口识别，定稿后才操作，持续监听改口。\n操作不设次数或时长上限，直到完成、接管、授权失效或出错。\n工作空间模式允许在其他应用操作。菜单栏点人工接管或按 Esc 停止。其他模式手动输入即接管。恢复需重新授权并开始新会话。")
-        let options = NSStackView(views: [remember, button("忘记", #selector(forget)), profile])
-        let mode = NSStackView(views:[NSTextField(labelWithString:"推理强度"), reasoning])
+        let options = NSStackView(views: [remember, keep, button("应用于已有密钥", #selector(retainExisting)), button("忘记", #selector(forget))])
+        let mode = NSStackView(views:[profile, NSTextField(labelWithString:"推理强度"), reasoning])
         let stack = NSStackView(views: [row, key, options, leaseInfo, goal, followButton, mode, note, settings, consent, actions, info, transcript])
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -374,6 +407,8 @@ import AppKit
         let token = epoch
         receiptCount = 0
         feedbackCount = 0
+        let audit = RTSessionAudit()
+        self.audit = audit
         optical = RTOptical(pid: target.pid, windowID: target.id, displayID: target.displayID)
         spokenFinal = false
         transcript.stringValue = " "
@@ -412,6 +447,7 @@ import AppKit
                 let session = RTProduct(pid: target.pid, windowID: target.id, key: secret, goal: text,
                     optical: false, expiry: expiry, environment: environment,
                     toolsEnabled: true, displayID: target.displayID, workspace: target.workspace, effort: selectedEffort, adapter:adapter, emit: { [weak self] event in
+                        audit.record(event)
                         guard let self, self.epoch == token else { return }
                         let kind = event["kind"] as? String
                         if kind != "stopped" { self.optical?.ingest(event) }
@@ -433,14 +469,14 @@ import AppKit
                             let reason = event["reason"] as? String ?? "unknown"
                             let label: String
                             switch reason {
-                            case "done": label = "模型报告任务完成"
+                            case "done": label = event["completion_source"] as? String == "model" ? "模型报告任务完成" : "已满足任务完成条件"
                             case "stop": label = "已停止"
                             case "manual","takeover": label = "已人工接管"
                             case "lease_expired": label = "密钥授权已过期"
                             case "target_lost","target_exited": label = "操作目标已失效"
                             default: label = "操作中断（\(reason)）"
                             }
-                            let message = "\(label)。已投递 \(self.receiptCount) 次，观察到画面反馈 \(self.feedbackCount) 次。"
+                            let message = "\(label)。已投递 \(self.receiptCount) 次，画面反馈 \(self.feedbackCount) 次，语义请求启动 \(audit.starts) 次。"
                             let linger = self.receiptCount > 0 && reason == "done"
                             if !linger { self.optical?.stop() }
                             Task { @MainActor in
@@ -495,7 +531,7 @@ import AppKit
             return result
         }
         let buttons = Set(titles(stack))
-        precondition(buttons.isSuperset(of: ["工作空间…", "刷新", "忘记", "开始", "语音开始", "取消", "钥匙串记住 2 小时"]))
+        precondition(buttons.isSuperset(of: ["工作空间…", "刷新", "忘记", "开始", "语音开始", "取消", "复用钥匙串", "保存至忘记", "应用于已有密钥"]))
         precondition(c.profile.itemTitles == ["启动默认", "快速 JPEG 544", "均衡 PNG 640", "精细 PNG 原尺寸"])
         precondition(c.effort == .none)
         for (index, choice) in RTModel.Effort.allCases.enumerated() {

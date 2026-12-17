@@ -11,6 +11,10 @@ struct RTCommand: Sendable, Equatable {
     let dispatch: String?
     var after: [Int]? = nil
     var box: [Int]? = nil
+    var rule: RTVisualRule? = nil
+    var finishOnCondition = false
+    var expected: RTVisualRule? = nil
+    var releaseOnDelivery = false
     var independentClick: Bool {
         op == "click" && modifiers.isEmpty && (dispatch == "independent" || dispatch == "independent_last")
     }
@@ -155,6 +159,10 @@ struct RTToolStream {
     static var planTool: [String:Any] {
         let fields: [String:Any] = [
             "title":["type":"string"],
+            "rule":RTVisualRule.schema,
+            "expected":RTVisualRule.schema,
+            "releaseOnDelivery":["type":"boolean","description":"Set only if a successful input receipt followed by a new frame is sufficient, without assuming the effect."],
+            "finishOnCondition":["type":"boolean","description":"Only for a user-defined final observable check. True permits completion on verified presence, or on disappearance after a recurring action with missing=advance."],
             "after":["type":"array","items":["type":"integer"]] as [String:Any],
             "box":["type":"array","items":["type":"integer"]] as [String:Any],
             "operation":["type":"string","enum":["click","doubleClick","rightClick","verify"]]
@@ -162,7 +170,7 @@ struct RTToolStream {
         let step: [String:Any] = ["type":"object","properties":fields,
             "required":["title","operation"],"additionalProperties":false]
         return ["type":"function","name":"target_plan",
-            "description":"Submit alone. Use exact control titles or a tight distinctive visual box [left,top,right,bottom] inclusive with the intended click at its center. Box refers to the current image. after lists zero-based prerequisites, [] for independent roots. Omit after for sequential steps. verify checks presence without clicking.",
+            "description":"Submit alone. title describes the target. Choose one binding: rule for a dynamic visual class with one matching connected object, exact accessible title, or a tight distinctive visual box [left,top,right,bottom] inclusive with the intended click at its center. Box refers to the current image. after lists zero-based prerequisites, [] for independent roots. Omit after for sequential steps. verify checks presence without clicking. Before a successor, a single gesture needs an expected visual rule (trigger once, matches after delivery) or explicit releaseOnDelivery. Repeating nodes with successors must exit on missing=advance.",
             "parameters":["type":"object","properties":["steps":["type":"array","items":step]],
                           "required":["steps"],"additionalProperties":false] as [String:Any]]
     }
@@ -181,7 +189,7 @@ struct RTToolStream {
             }
         }
         let commands = try steps.enumerated().map { index, step -> RTCommand in
-            guard Set(step.keys).isSubset(of:["title","operation","after","box"]),
+            guard Set(step.keys).isSubset(of:["title","operation","after","box","rule","expected","releaseOnDelivery","finishOnCondition"]),
                   let title = step["title"] as? String,
                   !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
                   let op = step["operation"] as? String,
@@ -192,6 +200,29 @@ struct RTToolStream {
             if let box = try integers(step["box"]) {
                 guard box.count == 4, box[0] < box[2], box[1] < box[3] else { throw ToolError.invalid }
                 command.box = box
+            }
+            if let object = step["rule"] {
+                let rule = try RTVisualRule.parse(object)
+                guard !rule.recurring || op == "click" else { throw ToolError.invalid }
+                command.rule = rule
+            }
+            if let value = step["releaseOnDelivery"] {
+                guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { throw ToolError.invalid }
+                command.releaseOnDelivery = flag.boolValue
+            }
+            if let value = step["expected"] {
+                let condition = try RTVisualRule.parse(value)
+                guard !condition.recurring, !command.releaseOnDelivery else { throw ToolError.invalid }
+                command.expected = condition
+            }
+            if op == "verify" || command.rule?.recurring == true {
+                guard command.expected == nil && !command.releaseOnDelivery else { throw ToolError.invalid }
+            }
+            if let value = step["finishOnCondition"] {
+                guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(),
+                      !flag.boolValue || op == "verify" || command.expected != nil || command.rule?.missing == .advance
+                else { throw ToolError.invalid }
+                command.finishOnCondition = flag.boolValue
             }
             return command
         }
@@ -204,6 +235,22 @@ struct RTToolStream {
                 guard commands.indices.contains(j) else { throw ToolError.invalid }
                 edges[j].append(i)
             }
+        }
+        for i in edges.indices where !edges[i].isEmpty {
+            let node = commands[i]
+            if let rule = node.rule, rule.recurring {
+                guard rule.missing == .advance else { throw ToolError.invalid }
+            } else {
+                guard node.dispatch == "verify" || node.expected != nil || node.releaseOnDelivery else {
+                    throw ToolError.invalid
+                }
+            }
+        }
+        // A local finish must be the sole sink: every other node is its ancestor.
+        if commands.contains(where: { $0.finishOnCondition }) {
+            let sinks = edges.indices.filter { edges[$0].isEmpty }
+            guard sinks.count == 1, commands[sinks[0]].finishOnCondition,
+                  commands.filter({ $0.finishOnCondition }).count == 1 else { throw ToolError.invalid }
         }
         var ready = incoming.indices.filter { incoming[$0] == 0 }
         var count = 0

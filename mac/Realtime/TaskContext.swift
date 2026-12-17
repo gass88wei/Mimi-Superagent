@@ -13,11 +13,22 @@ struct RTVisualTarget: Sendable {
 }
 
 @available(macOS 14, *)
+enum RTDetection: Sendable {
+    case absent, ambiguous, unobservable, found(RTVisualTarget)
+    var target: RTVisualTarget? {
+        if case .found(let value) = self { return value }
+        return nil
+    }
+}
+
+@available(macOS 14, *)
 struct RTVisualAdapter: Sendable {
     let token = UUID()
     let id: String
     let description: String
     var window: UInt32? = nil
+    var detect: (@Sendable (RTFrame) -> RTDetection)? = nil
+    var observable: @MainActor @Sendable (RTFrame) -> Bool = { _ in true }
     var validate: @MainActor @Sendable (RTFrame, RTCommand) -> Bool = { _, _ in true }
     let analyze: @Sendable (RTFrame, RTVisualTarget?, CGRect) -> RTVisualTarget?
 }
@@ -80,9 +91,11 @@ struct RTTaskPlan {
     func parents(_ i: Int) -> [Int] { steps[i].after ?? (i == 0 ? [] : [i-1]) }
     var ready: [Int] {
         steps.indices.filter { i in
-            !completed.contains(i) && submitted[i] == nil && parents(i).allSatisfy(completed.contains)
+            !completed.contains(i) && (submitted[i] == nil || steps[i].rule?.recurring == true || steps[i].expected != nil)
+                && parents(i).allSatisfy(completed.contains)
         }
     }
+    var activated = [Int:Data]()
     var posted: Int?
     var step: RTCommand { steps[index] }
 }
@@ -90,9 +103,9 @@ struct RTTaskPlan {
 @available(macOS 14, *)
 @MainActor final class RTCandidate {
     let adapter: RTVisualAdapter
-    let work = RTLatestWork<RTTrackingJob, (CGRect?,RTVisualTarget?)>()
+    let work = RTLatestWork<RTTrackingJob, RTDetection>()
     var offered: RTFrame?
-    var result: (RTFrame,RTVisualTarget?)?
+    var result: (RTFrame,RTDetection)?
     init(_ adapter: RTVisualAdapter) { self.adapter = adapter }
 }
 
@@ -257,6 +270,8 @@ struct RTActionRecord {
     var ready: Bool
     var started = false
     var cancelled = false
+    var completionSource = "model"
+    var bindRule: ((RTVisualRule,RTFrame,[Int]?) -> RTVisualAdapter?)?
     var bindVisual: ((RTFrame,[Int]) -> RTVisualAdapter?)?
     var bind: ((String) -> RTVisualAdapter?)?
     var plan: RTTaskPlan?

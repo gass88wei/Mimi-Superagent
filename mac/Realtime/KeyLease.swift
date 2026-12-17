@@ -12,7 +12,9 @@ import Security
         let key: String
         let saved: Date
         var seen: Date
-        var expiry: Date { saved.addingTimeInterval(7200) }
+        // Absent in v1 entries: an existing lease always keeps its original deadline.
+        var untilForgotten: Bool? = nil
+        var expiry: Date? { untilForgotten == true ? nil : saved.addingTimeInterval(7200) }
     }
 
     // Rotate the match token on every write, including clock checkpoints.
@@ -26,6 +28,7 @@ import Security
     private let now: () -> Date
     private let schedule: (TimeInterval, @escaping @MainActor () -> Void) -> Void
     private var pending: UUID?
+    private var currentToken: UUID?
 
     init(store: Store, now: @escaping () -> Date,
          schedule: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void) {
@@ -46,14 +49,28 @@ import Security
     }
     #endif
 
-    func save(_ key: String) throws {
+    @discardableResult func save(_ key: String, untilForgotten: Bool = false) throws -> Entry {
         guard !key.isEmpty, key.utf8.allSatisfy({ 33...126 ~= $0 }) else { throw Failure.invalid }
         let old = try store.read()?.0
         let date = now()
-        let entry = Entry(key: key, saved: date, seen: date)
+        let entry = Entry(key: key, saved: date, seen: date, untilForgotten: untilForgotten ? true : nil)
         let token = UUID()
         try store.write(old, token, JSONEncoder().encode(entry))
-        arm(token, Self.lifetime)
+        if untilForgotten { pending = nil } else { arm(token, Self.lifetime) }
+        return entry
+    }
+
+    // Explicit UI action only. Match the exact record the user elected to keep.
+    func retainExisting(untilForgotten: Bool = true) throws -> Bool {
+        guard let entry = try current() else { return false }
+        guard (entry.untilForgotten == true) != untilForgotten else { return true }
+        let date = now()
+        guard let old = currentToken, entry.expiry.map({ date < $0 }) ?? true else { return false }
+        let updated = Entry(key:entry.key, saved:date, seen:date, untilForgotten:untilForgotten ? true : nil)
+        let token = UUID()
+        try store.write(old, token, JSONEncoder().encode(updated))
+        if untilForgotten { pending = nil } else { arm(token, Self.lifetime) }
+        return true
     }
 
     func clear() throws {
@@ -64,24 +81,27 @@ import Security
     func load() throws -> String? { try current()?.key }
     var expiresAt: Date? { try? current()?.expiry }
 
-    private func current() throws -> Entry? {
+    func current() throws -> Entry? {
         guard let (token, bytes) = try store.read() else { return nil }
         let date = now()
         guard var entry = try? JSONDecoder().decode(Entry.self, from: bytes),
-              entry.saved <= entry.seen, entry.seen <= date, date < entry.expiry,
+              entry.saved <= entry.seen, entry.expiry.map({ entry.seen <= date && date < $0 }) ?? true,
               !entry.key.isEmpty, entry.key.utf8.allSatisfy({ 33...126 ~= $0 })
         else {
             try store.remove(token)
             pending = nil
             return nil
         }
+        currentToken = token
+        guard let expiry = entry.expiry else { pending = nil; return entry }
         if date > entry.seen {
             entry.seen = date
             let next = UUID()
             try store.write(token, next, JSONEncoder().encode(entry))
-            arm(next, entry.expiry.timeIntervalSince(date))
+            currentToken = next
+            arm(next, expiry.timeIntervalSince(date))
         } else if pending != token {
-            arm(token, entry.expiry.timeIntervalSince(date))
+            arm(token, expiry.timeIntervalSince(date))
         }
         return entry
     }

@@ -117,7 +117,8 @@ struct RTFrame: @unchecked Sendable {
   var displayBounds: CGRect = .null
   func sameGeometry(as other: RTFrame) -> Bool {
     binding == other.binding && width == other.width && height == other.height &&
-      captureBounds == other.captureBounds && displayBounds == other.displayBounds
+      captureBounds == other.captureBounds && displayBounds == other.displayBounds &&
+      windowLayers.elementsEqual(other.windowLayers, by: { $0.0 == $1.0 && $0.1 == $1.1 })
   }
 
   #if MIMI_FRAME_TESTS
@@ -487,6 +488,11 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       ordered.append(id)
     }
     return ordered.count == workspace.count ? ordered : nil
+  }
+
+  @MainActor func observesLayers(_ frame:RTFrame) -> Bool {
+    guard frame.binding == binding, !workspace.isEmpty, let live = workspaceWindows() else { return false }
+    return live == frame.windowLayers.map { $0.0 }
   }
 
   private func taskWindow(at point: CGPoint) -> UInt32? {

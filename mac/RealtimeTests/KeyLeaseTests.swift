@@ -98,7 +98,8 @@ import Foundation
         let start = Date(timeIntervalSince1970: 1800000000)
         var clock = start
         var jobs: [(TimeInterval, @MainActor () -> Void)] = []
-        let store = RTKeyLease.Store(read: { item }, write: { old, next, bytes in
+        var reads = 0
+        let store = RTKeyLease.Store(read: { reads += 1; return item }, write: { old, next, bytes in
             try check(item?.0 == old)
             item = (next, bytes)
         }, remove: { token in
@@ -139,6 +140,44 @@ import Foundation
         try a.clear()
         try a.clear()
         try check(a.load() == nil && a.expiresAt == nil)
+        try a.save("prior")
+        let oldTimer = jobs.last!.1
+        let saved = try b.save("persistent", untilForgotten:true)
+        try check(saved.expiry == nil)
+        oldTimer()
+        clock += 86400
+        reads = 0
+        let restored = try launch().current()
+        try check(restored?.key == "persistent" && restored?.expiry == nil && reads == 1)
+        try b.clear()
+        try check(launch().load() == nil)
+        try check(!a.retainExisting())
+        try a.save("migrate")
+        let scheduled = jobs.last!.1
+        try check(launch().retainExisting())
+        scheduled()
+        clock += 7201
+        try check(launch().load() == "migrate")
+        try check(launch().retainExisting(untilForgotten:false))
+        clock += 500
+        try check(launch().retainExisting(untilForgotten:false))
+        clock += 6700
+        try check(launch().current() == nil)
+        var faulty = store
+        var attempts = 0
+        faulty.remove = { token in
+            attempts += 1
+            if attempts == 1 { throw Failure.mismatch }
+            try store.remove(token)
+        }
+        let retry = RTKeyLease(store:faulty, now:{clock}, schedule:{jobs.append(($0,$1))})
+        try retry.save("retry")
+        clock += 7200
+        jobs.last!.1()
+        try check(item != nil && jobs.last!.0 == 60)
+        jobs.last!.1()
+        try check(item == nil && attempts == 2)
+        print("Keychain policy, single read and expiry (memory store) PASS")
     }
 }
 #endif

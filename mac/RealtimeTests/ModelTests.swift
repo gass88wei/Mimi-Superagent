@@ -344,7 +344,7 @@ extension ModelTests {
             precondition(next["tool_choice"] as? String == "required")
             precondition(next["max_output_tokens"] == nil && next["thinking"] == nil)
             let tools = next["tools"] as! [[String:Any]]
-            precondition(tools.count == 11 && tools.allSatisfy { $0["type"] as? String == "function" && $0["name"] != nil })
+            precondition(tools.count == 12 && tools.contains { $0["name"] as? String == "target_plan" } && tools.allSatisfy { $0["type"] as? String == "function" && $0["name"] != nil })
             let input = next["input"] as! [[String:Any]]
             precondition(input.count == 6 && input[1]["type"] as? String == "reasoning")
             precondition(input[4]["call_id"] as? String == "c" && (input[4]["output"] as! String).contains("1/1"))
@@ -380,14 +380,14 @@ extension ModelTests {
             let newRequest = try other.makeRequest(goal:"separate", width:8,height:4, base64:"AQ==")
             let newBody = try JSONSerialization.jsonObject(with:newRequest.httpBody!) as! [String:Any]
             precondition((newBody["tools"] as! [[String:Any]]).contains { $0["name"] as? String == "target_plan" })
-            let graph = #"{"steps":[{"operation":"click","title":"join","after":[1,2]},{"operation":"click","title":"a","after":[],"box":[0,1,3,5]},{"operation":"click","title":"b","after":[]}]}"#
+            let graph = #"{"steps":[{"operation":"click","title":"join","after":[1,2]},{"operation":"click","title":"a","releaseOnDelivery":true,"after":[],"box":[0,1,3,5]},{"operation":"click","title":"b","releaseOnDelivery":true,"after":[]}]}"#
             let nodes = try RTToolStream.plan(id:"dag",arguments:graph)
             precondition(nodes[0].after == [1,2] && nodes[1].box == [0,1,3,5])
             for invalid in ["[0]","[1,1]","[3]","[true]"] {
                 precondition((try? RTToolStream.plan(id:"dag",arguments:graph.replacingOccurrences(of:"[1,2]",with:invalid))) == nil)
             }
             let plans = RTResponseItems()
-            let args = #"{"steps":[{"title":"Next","operation":"click"},{"title":"Finish","operation":"verify"}]}"#
+            let args = #"{"steps":[{"title":"Next","operation":"click","releaseOnDelivery":true},{"title":"Finish","operation":"verify"}]}"#
             let call = ["type":"function_call","name":"target_plan","call_id":"p","arguments":args]
             let item: [String:Any] = ["output_index":0,"item":call]
             plans.plansEnabled = true

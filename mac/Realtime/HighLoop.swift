@@ -17,6 +17,7 @@ import QuartzCore
     var local: RTPlannedAction?
     var approval: Task<Void, Never>?
     var approvalID = 0
+    var confirming: RTTaskStamp?
     func revokeLocal() {
         approvalID += 1
         approval?.cancel()
@@ -115,6 +116,7 @@ import QuartzCore
     private let drain: () -> Void
     private let watch: (RTFrame?) -> Void
     private var decisionNote: String?
+    private var decisionReason: String? = "initial"
     private let current: (RTFrame) -> Bool
     private var expired: Bool { task.deadline().map { CACurrentMediaTime() >= $0 } ?? false }
     private let claim: (RTFrame) -> Bool
@@ -225,7 +227,7 @@ import QuartzCore
         var row = fields
         row["kind"] = kind
         row["task_id"] = task.id.uuidString
-        row["geometry_epoch"] = task.vision.geometryEpoch
+        if row["geometry_epoch"] == nil { row["geometry_epoch"] = task.vision.geometryEpoch }
         row["seq"] = seq
         row["intent_version"] = version
         row["request_id"] = request
@@ -297,6 +299,7 @@ import QuartzCore
     private func intent(compatible: Bool, ready: Bool) {
         guard !stopped else { return }
         self.ready = ready
+        decisionReason = "intent"
         queue.revokeLocal()
         task.clearPlan()
         task.vision.registry.solution = nil
@@ -414,7 +417,9 @@ import QuartzCore
             queue.owner = turn
         }
         register(id, sample.seq, revision)
-        var fields: [String: Any] = ["provisional": !final, "lookahead": parent != nil]
+        let cause = parent != nil ? "lookahead" : decisionReason ?? "no_active_plan"
+        if parent == nil { decisionReason = nil }
+        var fields: [String: Any] = ["provisional": !final, "lookahead": parent != nil, "cause":cause]
         if let parent { fields["predecessor"] = parent.id }
         log("request_started", turn, fields)
         guard owns(turn) else { return }
@@ -461,7 +466,7 @@ import QuartzCore
     }
 
     private func fail(_ turn: Batch, _ why: String) {
-        log("turn_failed", turn)
+        log("turn_failed", turn, ["reason":why])
         if queue.closing === turn {
             end(why)
         } else if queue.successor === turn {
@@ -523,6 +528,7 @@ import QuartzCore
         // uses this cache as its baseline. Identical newer pixels can be
         // certified immediately, different ones still need analysis.
         let validated = latest.seq == work.sample.seq || !latest.changed(from: work.sample)
+        guard validated || output.1 != nil else { return }
         let accepted = validated ? latest : work.sample
         let registry = self.task.vision.registry
         guard registry.analyzed.map({ $0.seq <= accepted.seq }) ?? true else { return }
@@ -551,7 +557,7 @@ import QuartzCore
     }
 
     private func targetLost(_ sample: RTFrame) {
-        if task.plan?.posted != nil || (task.plan != nil && sample.seq != frame?.seq) { return }
+        guard task.plan?.posted == nil, sample.seq == frame?.seq, current(sample) else { return }
         let registry = task.vision.registry
         guard registry.unavailable != registry.epoch else { return }
         registry.unavailable = registry.epoch
@@ -560,6 +566,12 @@ import QuartzCore
             "target_unavailable", task.semantic?.request ?? task.requestID,
             revision, sample.seq, ["target_epoch": registry.epoch])
         guard let intent = task.semantic else { return }
+        if task.plan != nil, task.vision.adapter?.detect != nil, registry.target == nil {
+            // Re-evaluate the active rule, distinguishing ambiguity from an observed gap.
+            releaseStep()
+            kick()
+            return
+        }
         if task.plan != nil {
             reassess("Current control missing, ambiguous or invalid. Re-evaluate before continuing.")
             return
@@ -574,6 +586,7 @@ import QuartzCore
         // physical effects remain in the task ledger.
         invalidate()
         parked = nil
+        decisionReason = "lost_binding"
         decisionNote = "The tracked target is no longer unambiguous. Reassess the current scene."
     }
 
@@ -591,6 +604,7 @@ import QuartzCore
         parked = nil
         retireFeedback(all: true)
         if let frame {
+            decisionReason = "geometry"
             event("plan_invalidated", task.requestID, revision, frame.seq, ["reason": "geometry"])
         }
     }
@@ -665,7 +679,7 @@ import QuartzCore
                     callID:first.callID, operation:"click", trigger:trigger)
                 task.decisions.append((batch.id,revision,first.op))
             } else {
-                guard (task.bind != nil || task.bindVisual != nil), batch.queue.allSatisfy({ $0.callID == first.callID &&
+                guard (task.bind != nil || task.bindVisual != nil || task.bindRule != nil), batch.queue.allSatisfy({ $0.callID == first.callID &&
                     ["click","doubleClick","rightClick","verify"].contains($0.dispatch ?? "") })
                 else { end("invalid_decision"); return }
                 task.plan = RTTaskPlan(stamp:task.stamp, request:batch.id, steps:batch.queue, source:batch.source)
@@ -683,12 +697,13 @@ import QuartzCore
         progress(on:sample)
     }
 
-    private func reassess(_ note: String) {
+    private func reassess(_ note: String, cause: String = "lost_binding") {
         // Do not submit a follow-up with an uncommitted function call.
         guard queue.owner == nil else { return }
         queue.revokeLocal()
         task.clearPlan()
         decisionNote = note
+        decisionReason = cause
         parked = nil
         kick()
     }
@@ -700,7 +715,9 @@ import QuartzCore
             let step = graph.steps[i]
             if task.candidates[i] == nil {
                 let adapter: RTVisualAdapter?
-                if let box = step.box { adapter = task.bindVisual?(graph.source,box) }
+                let condition = graph.submitted[i] == nil ? step.rule : step.expected ?? step.rule
+                if let rule = condition { adapter = task.bindRule?(rule,graph.source,step.box) }
+                else if let box = step.box { adapter = task.bindVisual?(graph.source,box) }
                 else { adapter = task.bind?(step.text) }
                 guard let adapter else { continue }
                 task.candidates[i] = RTCandidate(adapter)
@@ -708,11 +725,14 @@ import QuartzCore
             guard let candidate = task.candidates[i], candidate.offered?.seq != sample.seq else { continue }
             candidate.offered = sample
             let job = RTTrackingJob(stamp:graph.stamp,sample:sample,base:candidate.result?.0,
-                previous:candidate.result?.1,adapter:candidate.adapter)
-            candidate.work.offer(job,compute:{ $0.compute() }) { [weak self,weak candidate] work,output in
+                previous:candidate.result?.1.target,adapter:candidate.adapter)
+            candidate.work.offer(job,compute:{ work -> RTDetection in
+                if let detect = work.adapter.detect { return detect(work.sample) }
+                return work.compute().1.map(RTDetection.found) ?? .absent
+            }) { [weak self,weak candidate] work,output in
                 guard let self, let candidate, self.task.candidates[i] === candidate,
                       self.task.stamp == work.stamp else { return }
-                candidate.result = (work.sample,output.1)
+                candidate.result = (work.sample,output)
                 self.kick()
             }
         }
@@ -728,6 +748,23 @@ import QuartzCore
         task.semantic = nil
     }
 
+    private func completeStep(_ graph: RTTaskPlan, index:Int, sample:RTFrame, condition:String) {
+        guard graph.stamp == task.stamp, current(sample), queue.outstanding.isEmpty else { return }
+        let finish = graph.steps[index].finishOnCondition
+        // A trailing transport error must not be reported as success.
+        guard !finish || queue.owner == nil else { return }
+        var updated = graph
+        updated.completed.insert(index)
+        task.plan = updated
+        task.candidates.removeValue(forKey:index)?.work.close()
+        releaseStep()
+        event("step_verified",graph.request,revision,sample.seq,["step":index,"condition":condition])
+        if finish && updated.completed.count == updated.steps.count && graph.stamp == task.stamp && !stopped {
+            task.completionSource = "observed_" + condition
+            end("done")
+        } else { kick() }
+    }
+
     private func progress(on sample: RTFrame) {
         guard final else { return }
         if var plan = task.plan {
@@ -736,10 +773,11 @@ import QuartzCore
                 plan.posted = nil
                 releaseStep()
             }
-            for (i,id) in plan.submitted where !plan.completed.contains(i) {
+            for (i,id) in plan.submitted where !plan.completed.contains(i) && plan.steps[i].rule?.recurring != true {
                 guard let record = task.history[id], record.delivery == .delivered,
                       let down = record.down, sample.shown > down, sample.seq > record.seq,
-                      record.changedAt != nil else { continue }
+                      plan.steps[i].releaseOnDelivery else { continue }
+                // This edge explicitly requires delivery, not proof of a UI effect.
                 plan.completed.insert(i)
             }
             task.plan = plan
@@ -749,11 +787,11 @@ import QuartzCore
                 let ready = plan.ready
                 if ready.isEmpty {
                     if plan.completed.count == plan.steps.count {
-                        reassess("Plan exhausted. Check the latest image and verify the goal before done.")
+                        reassess("Plan exhausted. Check the latest image and verify the goal before done.", cause:"plan_review")
                     } else if plan.submitted.contains(where: { i,id in
                         !plan.completed.contains(i) && sample.shown > (task.history[id]?.down ?? .infinity)
                     }) {
-                        reassess("Input delivered without verified change. Check before continuing.")
+                        reassess("Input delivered. No local completion predicate established the effect.",cause:"effect_review")
                     }
                     return
                 }
@@ -761,25 +799,68 @@ import QuartzCore
                 var selected: (Int,RTVisualAdapter,RTVisualTarget)?
                 for i in ready {
                     guard let candidate = task.candidates[i] else { continue }
-                    guard let (source,target) = candidate.result, source.seq == sample.seq ||
-                        !source.changed(from:sample) else { waiting = true; continue }
-                    if let target, target.id == candidate.adapter.id {
+                    guard let (source,detection) = candidate.result, source.sameGeometry(as:sample),
+                          source.seq == sample.seq || !source.changed(from:sample) else { waiting = true; continue }
+                    let expected = plan.submitted[i] == nil ? nil : plan.steps[i].expected
+                    if let rule = expected ?? plan.steps[i].rule {
+                        if let prior = plan.submitted[i] {
+                            guard let record = task.history[prior], record.delivery == .delivered,
+                                  let down = record.down, source.shown > down, source.seq > record.seq
+                            else { waiting = true; continue }
+                        }
+                        switch detection {
+                        case .unobservable:
+                            reassess("The search area is obscured or its window changed. No absence can be inferred.",cause:"unobservable")
+                            return
+                        case .ambiguous:
+                            reassess("Multiple or invalid visual matches. Re-evaluate before any more input.",cause:"ambiguous")
+                            return
+                        case .absent:
+                            if rule.missing == .review {
+                                reassess("The visual predicate has no match. Review the scene.",cause:"missing")
+                                return
+                            }
+                            if rule.missing == .advance, plan.submitted[i] != nil {
+                                guard current(sample) else { return }
+                                guard candidate.adapter.observable(sample) else {
+                                    reassess("Scope is no longer observable.",cause:"unobservable")
+                                    return
+                                }
+                                completeStep(plan, index:i, sample:sample, condition:"absent")
+                                return
+                            }
+                            // A real observed gap permits another appearance, even with identical pixels.
+                            plan.activated.removeValue(forKey:i)
+                            task.plan = plan
+                            waiting = true
+                            continue
+                        case .found(let target):
+                            if let key = plan.activated[i], rule.trigger == .appearance || key == target.actionKey {
+                                waiting = true
+                                continue
+                            }
+                        }
+                    }
+                    if let target = detection.target, target.id == candidate.adapter.id {
                         selected = (i,candidate.adapter,target)
                         break
                     }
                 }
-                guard let (i,adapter,target) = selected, let op = plan.steps[i].dispatch else {
+                guard let (i,adapter,target) = selected, let requested = plan.steps[i].dispatch else {
                     if !waiting { reassess("No ready target binds uniquely. Re-evaluate the current screen.") }
                     return
                 }
-                task.candidates.removeValue(forKey:i)?.work.close()
+                let op = plan.submitted[i] != nil && plan.steps[i].expected != nil ? "verify" : requested
+                if plan.steps[i].rule?.recurring != true { task.candidates.removeValue(forKey:i)?.work.close() }
                 plan.index = i
                 task.plan = plan
                 releaseStep()
                 task.vision.adapter = adapter
                 task.semantic = SemanticIntent(stamp:plan.stamp, request:plan.request,
-                    targetID:adapter.id, callID:plan.step.callID, operation:op, trigger:"once")
-                event("step_bound",plan.request,revision,sample.seq,["step":i,"op":op,"after":plan.parents(i)])
+                    targetID:adapter.id, callID:plan.step.callID, operation:op, trigger:plan.step.rule?.trigger.rawValue ?? "once")
+                event("step_bound",plan.request,revision,sample.seq,["step":i,"op":op,"after":plan.parents(i),
+                    "binding":adapter.detect != nil ? "predicate" : plan.step.box == nil ? "named" : "template",
+                    "trigger":task.semantic?.trigger ?? "once"])
                 task.vision.registry.update(target,on:sample)
                 prepareSpatial()
                 return
@@ -788,16 +869,12 @@ import QuartzCore
                 reassess("Current control missing, ambiguous or invalid. Re-evaluate before continuing.")
                 return
             }
-            if plan.step.dispatch == "verify" {
+            if task.semantic?.operation == "verify" {
                 guard let solution = task.vision.registry.solution,
                       solution.job.sample.seq == sample.seq, current(sample) else { return }
                 let matched = task.vision.adapter?.validate(sample,solution.command) == true
                 guard matched else { reassess("Presence check failed. Inspect the latest screen."); return }
-                plan.completed.insert(plan.index)
-                task.plan = plan
-                event("step_verified",plan.request,revision,sample.seq,["step":plan.index])
-                releaseStep()
-                kick()
+                completeStep(plan, index:plan.index, sample:sample, condition:"present")
                 return
             }
         }
@@ -815,6 +892,8 @@ import QuartzCore
             plan.job.sample.sameGeometry(as: latest),
             plan.job.sample.agrees(with: latest, x: plan.command.x, y: plan.command.y)
         else { return false }
+        if let graph = task.plan, let key = graph.activated[graph.index],
+            policy.trigger == "appearance" || key == plan.job.target.actionKey { return false }
         if let last = task.lastTrigger, last.target == policy.targetID {
             guard policy.trigger == "replacement", last.epoch != plan.job.epoch,
                 last.key != plan.job.target.actionKey
@@ -827,7 +906,7 @@ import QuartzCore
     }
 
     private func drive(_ policy: SemanticIntent) {
-        guard queue.approval == nil, let plan = task.vision.registry.solution,
+        guard queue.confirming != task.stamp, queue.approval == nil, let plan = task.vision.registry.solution,
             eligible(plan, policy)
         else { return }
         queue.local = plan
@@ -837,7 +916,18 @@ import QuartzCore
             guard let self, !Task.isCancelled, token == self.queue.approvalID else { return }
             self.drain()
             guard !Task.isCancelled, token == self.queue.approvalID else { return }
+            self.queue.confirming = policy.stamp
             let approved = self.eligible(plan, policy) ? await self.confirm(command.x, command.y) : nil
+            if self.queue.confirming == policy.stamp { self.queue.confirming = nil }
+            // A refusal belongs to the semantic instruction even when the target
+            // moved during confirmation. It cannot terminate a replacement plan.
+            let instructionLive = self.task.semantic?.request == policy.request &&
+                self.task.semantic?.callID == policy.callID || self.task.plan?.request == policy.request
+            if approved == false, self.task.stamp == policy.stamp, instructionLive, !self.stopped {
+                self.end("declined")
+                return
+            }
+            self.kick()
             self.drain()
             guard !Task.isCancelled, token == self.queue.approvalID else { return }
             self.queue.approval = nil
@@ -1002,6 +1092,7 @@ import QuartzCore
             return
         }
         turn.cancel()
+        decisionReason = "next_action"
         launch(frame)
     }
 
@@ -1103,7 +1194,12 @@ import QuartzCore
         turn.approval = Task { [weak self, weak turn] in
             guard let self, let turn, self.queue.owner === turn, !Task.isCancelled else { return }
             self.drain()
+            let stamp = self.task.stamp
             let approved = self.valid(command, in: turn) ? await self.confirm(command.x, command.y) : nil
+            if approved == false, self.task.stamp == stamp, self.queue.owner === turn, !self.stopped {
+                self.end("declined")
+                return
+            }
             guard self.queue.owner === turn, !self.stopped, !Task.isCancelled else { return }
             turn.approval = nil
             self.drain()
@@ -1193,6 +1289,14 @@ import QuartzCore
             turn.childAttempted = false
         } else if let target = task.vision.registry.target {
             if var graph = task.plan {
+                if graph.step.rule?.recurring == true {
+                    graph.activated[graph.index] = target.actionKey
+                    if let previous = graph.submitted[graph.index],
+                        let old = queue.feedback.removeValue(forKey:previous) {
+                        unknown += 1
+                        report("visual_feedback_unknown",old,["level":"L3"])
+                    }
+                }
                 graph.posted = input.id
                 graph.submitted[graph.index] = input.id
                 task.plan = graph
