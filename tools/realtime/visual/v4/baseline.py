@@ -25,7 +25,7 @@ def request(t, im, columns):
     crop = np.asarray(im.crop((x,y,r,b)), dtype=np.uint8)
     previous = [float(t[k]) for k in ("prior_x","prior_y")] if t["prior_x"] else None
     return dict(width=r-x, height=b-y, scale=2, x=x/2, y=y/2, a=center(-1,"left"), b=center(1,"right"),
-                previous=previous, columns=columns, screenWidth=int(t["screen_w"]),
+                previous=previous, columns=round(float(t["screen_w"])/float(t["step"])) if columns is None else columns, screenWidth=int(t["screen_w"]),
                 ox=float(t["origin_x"]), oy=float(t["origin_y"]),
                 data=base64.b64encode(crop.tobytes()).decode("ascii"))
 

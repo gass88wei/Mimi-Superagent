@@ -24,7 +24,6 @@ struct RTCommand: Sendable, Equatable {
     var x = 0, y = 0, x2 = 0, y2 = 0, dx = 0, dy = 0
     var text = "", modifiers = [String](), callID = ""
     var dispatch: String? = nil
-    var spatial: [String:Double]? = nil
     var independentClick: Bool {
         op == "click" && modifiers.isEmpty && (dispatch == "independent" || dispatch == "independent_last")
     }
@@ -41,7 +40,7 @@ struct RTDecision: Sendable {
 
 @available(macOS 14.0, *)
 @MainActor final class RTModel {
-    var high = false, onDemand = false, gridOnly = false
+    var high = false
     func stopReason(_ error: Error) -> String { "model_failed" }
     typealias Sink = AsyncThrowingStream<[RTCommand], Error>.Continuation
     private var channels = [Int:Sink]()
@@ -130,14 +129,8 @@ struct RTDecision: Sendable {
     var window: UInt32? = 101
     var postedWindows = [UInt32?]()
     func clickScope(_ command: RTCommand, source: RTFrame) -> UInt32? { window }
-    var onSnapshot: (() -> Void)?
     func keyboardGuard() -> @MainActor () -> Bool { { self.focusOK } }
     private var lastSeq: Int?
-    func snapshot() async throws -> Int? {
-        guard let onSnapshot else { return nil }
-        onSnapshot()
-        return lastSeq
-    }
     var native = [String]()
     func post(command: RTCommand, source: RTFrame, clickWindow: UInt32?, focusGuard: (@MainActor () -> Bool)? = nil, motion: @escaping @MainActor (Double, Double, String, Double) -> Void,
               completion: @escaping (Bool, Double) -> Void) throws {
@@ -231,32 +224,6 @@ struct RTDecision: Sendable {
         print("High scheduling offline PASS")
     }
 
-    static func continuousGrid() async throws {
-        let s = RTSurface(), m = RTModel()
-        m.high = true
-        m.gridOnly = true
-        var receipts = 0
-        let runtime = RTRuntime(surface:s, model:m, goal:"grid", emit:{ event in
-            if event["kind"] as? String == "receipt" { receipts += 1 }
-        }, confirm:{ _,_ in true })
-        try await runtime.start()
-        for i in 1...245 {
-            s.frame(RTFrame(seq:2*i, scene:i))
-            await until { m.calls.count == i }
-            m.yieldCommands([RTCommand(op:"click",x:10,y:10)])
-            await until { s.posts.count == i }
-            s.callbacks[i-1](true, CACurrentMediaTime())
-            m.items?.finish()
-            await until { m.prefixes.count == i }
-            runtime.updateIntent("  ", final:false)
-            s.frame(RTFrame(seq:2*i+1, scene:i, outside:1))
-            await until { m.offered.last == 2*i+1 }
-            precondition(m.calls.count == i && !s.cancelled)
-        }
-        precondition(receipts == 245 && s.invalidations == 0)
-        runtime.stop("manual")
-    }
-
     static func interruptedResponse() async throws {
         let s = RTSurface(), m = RTModel()
         m.high = true
@@ -309,11 +276,9 @@ struct RTDecision: Sendable {
 
     static func races() async throws {
         let click = RTCommand(op:"click", x:5, y:5, callID:"first")
-        for mode in ["abandon", "partial", "ondemand", "no_change", "revert", "burst", "revision", "focus", "late", "error"] {
+        for mode in ["abandon", "partial", "revert", "burst", "revision", "focus", "late", "error"] {
             let s = RTSurface(), m = RTModel()
             m.high = true
-            m.gridOnly = mode == "no_change" || mode == "ondemand"
-            m.onDemand = mode == "ondemand"
             var events = [[String:Any]]()
             var held: CheckedContinuation<Bool,Never>?
             var drained = false
@@ -335,12 +300,6 @@ struct RTDecision: Sendable {
                 await Task.yield()
                 precondition(s.posts.isEmpty)
                 continue
-            }
-            if m.onDemand {
-                s.frame(RTFrame(seq:2,scene:1))
-                await until { m.offered.last == 2 }
-                precondition(s.posts.isEmpty)
-                m.finish(request:1)
             }
             await until { s.callbacks.count == 1 }
             let down = CACurrentMediaTime()
@@ -368,16 +327,6 @@ struct RTDecision: Sendable {
                 s.callbacks[0](false,down)
                 await until { s.cancelled }
                 precondition(s.posts == [1] && events.contains { $0["reason"] as? String == "partial_input" })
-            case "no_change":
-                s.onSnapshot = { fatalError("streaming mode took an independent screenshot") }
-                m.finish(request:1)
-                s.callbacks[0](true,down)
-                await until { m.prefixes == [1] }
-                s.frame(RTFrame(seq:2,scene:1))
-                await until { m.offered.last == 2 }
-                precondition(m.calls == [1] && s.posts == [1])
-                s.frame(RTFrame(seq:3,scene:2))
-                await until { m.calls == [1,3] }
             case "revert", "burst", "error":
                 s.frame(RTFrame(seq:2,scene:2))
                 await until { m.calls == [1,2] }
@@ -567,7 +516,6 @@ struct RTDecision: Sendable {
         try await concurrencyCases()
         print("Independent scheduler cases PASS")
         try await interruptedResponse()
-        try await continuousGrid()
         try await streamedScheduling()
         try await supersededEncoding()
         let s = RTSurface(), m = RTModel()

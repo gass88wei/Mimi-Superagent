@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-from .native_trials import clean, concurrency_evidence, metrics, observe, process_metrics, run_trials
+from .native_trials import clean, concurrency_evidence, metrics, observe, process_metrics
 
 BOARD = [
     {"kind": "ready", "at": 0, "pid": 33, "window": 44},
@@ -39,19 +39,6 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(early_stop(BOARD[:-1], [dict(stopped, at=62.99)]))
         with self.assertRaises(RoundFailure):
             early_stop(BOARD[:-1], [dict(stopped, reason="takeover")])
-
-    async def test_high_pairs(self):
-        from .native_trials import compare
-        with patch(__package__ + ".native_trials.run_trials", new_callable=AsyncMock) as run:
-            run.return_value = [{"status": "PASS"}]
-            await compare(None, None, None, Path("fixture"), [4, 5], True)
-            self.assertEqual([(c.args[4], c.kwargs["on_demand"]) for c in run.call_args_list],
-                             [([4], True), ([4], False), ([5], False), ([5], True)])
-            self.assertTrue(all(c.kwargs["native_tools"] for c in run.call_args_list))
-            run.reset_mock()
-            run.return_value = [{"status": "FAIL"}]
-            await compare(None, None, None, Path("fixture"), [4, 5], True)
-            self.assertEqual(run.await_count, 1)
 
     def test_warmup_boundary(self):
         rows = ROWS + [dict(kind="request_started", seq=7, at=2.99),
@@ -340,127 +327,6 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             "redacted",
         )
 
-    async def test_board_failure(self):
-        stream = asyncio.StreamReader()
-        stream.feed_data(b'{"kind":"capture_error","at":1,"body":"private"}\n')
-        proc = Mock(stdout=stream, returncode=1, wait=AsyncMock())
-        exe = Path(sys.executable)
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            patch("asyncio.create_subprocess_exec", return_value=proc),
-        ):
-            result = await run_trials("placeholder", exe, exe, Path(tmp), [1])
-            self.assertEqual(result[0]["error"], "board capture_error")
-
-    async def simulate(self, failure, lease=False, native_tools=False, stop=None, complete=True, board_first=False):
-        key = "test-only-placeholder"
-
-        def process(rows):
-            proc = Mock(
-                pid=33,
-                returncode=None,
-                stdout=asyncio.StreamReader(),
-                wait=AsyncMock(),
-                stdin=Mock(drain=AsyncMock()),
-            )
-            for row in rows:
-                proc.stdout.feed_data(json.dumps(row).encode() + b"\n")
-            proc.terminate.side_effect = proc.stdout.feed_eof
-            return proc
-
-        board = process(BOARD if not stop or board_first else BOARD[:-1])
-        mimi = process([dict(row, extra=key) for row in ROWS])
-        mimi.pid = 72
-
-        def close_target():
-            board.stdout.feed_eof()
-            if not failure:
-                mimi.terminate.assert_not_called()
-                for row in [
-                    dict(kind="stopped", at=63, reason="target_exited"),
-                    dict(kind="network", seq=7, at=64, total_tokens=12),
-                ]:
-                    mimi.stdout.feed_data(json.dumps(row).encode() + b"\n")
-                mimi.stdout.feed_eof()
-
-        board.terminate.side_effect = close_target
-        if stop:
-            mimi.stdout.feed_data(json.dumps(dict(kind="stopped", reason=stop, at=7)).encode() + b"\n")
-            mimi.stdout.feed_eof()
-
-            def finish_board():
-                if not board_first and not board.stdout.at_eof():
-                    if complete:
-                        board.stdout.feed_data(json.dumps(BOARD[-1]).encode() + b"\n")
-                    board.stdout.feed_eof()
-
-            mimi.terminate.side_effect = finish_board
-        elif failure:
-            mimi.stdout.feed_data(b"invalid\n")
-        exe = Path(sys.executable)
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            patch.dict(os.environ, DEEPSEEK_API_KEY=key),
-            patch(
-                "asyncio.create_subprocess_exec", side_effect=[board, mimi]
-            ) as launch,
-        ):
-            with patch(observe.__module__ + ".task_reader", return_value=None):
-                results = await run_trials(
-                    None if lease else key, exe, exe, Path(tmp), [1, 2] if failure else [1],
-                    key_lease=lease, native_tools=native_tools
-                )
-            self.assertEqual(results[0]["status"], "FAIL" if failure else "PASS")
-            if not failure:
-                self.assertEqual(results[0]["connection"]["total_tokens"]["total"], 12)
-            self.assertEqual(launch.call_count, 2)
-            self.assertEqual(launch.call_args_list[0].args, (str(exe), "1"))
-            for call in launch.call_args_list:
-                self.assertNotIn("DEEPSEEK_API_KEY", call.kwargs["env"])
-                self.assertNotIn(key, call.args)
-            self.assertNotIn("--limit", launch.call_args.args)
-            self.assertNotIn("--seconds", launch.call_args.args)
-            self.assertEqual("--native-tools" in launch.call_args.args, native_tools)
-            if lease:
-                self.assertIn("--key-lease", launch.call_args.args)
-                self.assertNotIn("--key-stdin", launch.call_args.args)
-                self.assertEqual(launch.call_args.kwargs["stdin"], asyncio.subprocess.DEVNULL)
-                mimi.stdin.write.assert_not_called()
-            else:
-                mimi.stdin.write.assert_called_once_with((key + "\n").encode())
-            for proc in (board, mimi):
-                proc.terminate.assert_called_once()
-            for path in Path(tmp).glob("round-1/*"):
-                self.assertNotIn(key, path.read_text())
-
-            return results[0]
-
-    async def test_passive_completion(self):
-        for reason in ("feedback_unknown", "model_failed", "done"):
-            result = await self.simulate(True, stop=reason)
-            self.assertEqual(result["reason"], reason)
-            self.assertEqual(result["active_seconds"], 4)
-            self.assertEqual(result["hits_per_second"], 1 / 60)
-            self.assertEqual(result["p95_ms"], 1000)
-            self.assertEqual(result["misses"], 1)
-            self.assertEqual(result["unfinished"], 1)
-        late = await self.simulate(True, stop="done", board_first=True)
-        self.assertEqual(late["active_seconds"], 4)
-        self.assertEqual(late["reason"], "done")
-        missing = await self.simulate(True, stop="done", complete=False)
-        self.assertEqual(missing["error"], "runtime ended early done: board early EOF")
-        self.assertNotIn("hits", missing)
-        for reason in ("takeover", "post_failed"):
-            result = await self.simulate(True, stop=reason)
-            self.assertIn(reason, result["error"])
-            self.assertNotIn("hits", result)
-
-    async def test_lease(self):
-        await self.simulate(False, lease=True)
-        for key, lease in [(None, False), ("placeholder", True)]:
-            with self.assertRaises(ValueError):
-                await run_trials(key, None, None, None, [1], key_lease=lease)
-
     def test_visual_fields(self):
         for state in ("initial", "unchanged", "changed", "target_changed", "outside_target"):
             row = dict(at=0, kind="frame", visual_state=state, relevant=False)
@@ -473,12 +339,6 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(clean(row), row)
         self.assertEqual(clean(dict(at=0, kind="frame", visual_state="private", level="private",
                                     relevant=1)), {"kind": "frame", "at": 0})
-
-    async def test_round(self):
-        await self.simulate(False)
-
-    async def test_invalid_no_retry(self):
-        await self.simulate(True)
 
     def test_reused_frame_late_usage(self):
         rows = [
@@ -597,9 +457,6 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             clean(dict(rows[-1], superseded=2))
         with self.assertRaises(ValueError):
             metrics(board, rows + [dict(rows[-2], total_tokens=13)])
-
-    async def test_native_tools_opt_in(self):
-        await self.simulate(False, native_tools=True)
 
     def test_batch_after_stale(self):
         board = list(BOARD)

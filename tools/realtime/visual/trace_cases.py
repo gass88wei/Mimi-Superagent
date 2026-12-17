@@ -56,9 +56,7 @@ def render(folder):
     with (folder/"cases.csv").open("w") as f:
         w=csv.writer(f,lineterminator="\n")
         w.writerow(["case","group","level","mask_sha256"])
-        last=None
         for i,(name,value,mask) in enumerate(sequence(),1):
-            assert last is None or not (last & mask).any()
             rgb=np.empty((640,640,3),np.uint8)
             rgb[:]=(26,31,43)
             rgb[mask]=BLUE
@@ -66,7 +64,6 @@ def render(folder):
             im.save(folder/f"{i}.png")
             (folder/f"{i}.bgra").write_bytes(im.convert("RGBA").tobytes("raw","BGRA"))
             w.writerow([i,name,value,hashlib.sha256(mask.tobytes()).hexdigest()])
-            last=mask
     print(i)
 
 

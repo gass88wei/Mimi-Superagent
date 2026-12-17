@@ -17,9 +17,6 @@ src=../Realtime
 run_suite ToolCalls "$src/ToolCalls.swift"
 run_suite Frame "$src"/{ToolCalls,Surface}.swift
 run_suite Model "$src"/{ToolCalls,Surface,Ingress,Model}.swift
-swiftc -swift-version 5 -target arm64-apple-macosx12.0 \
-    -module-cache-path "$tmp/cache" -D MIMI_REALTIME -D MIMI_FRAME_TESTS \
-    "$src"/{ToolCalls,Surface,Ingress,Model}.swift VisionBridge.swift -o "$tmp/bridge" || failed=1
 run_suite Runtime "$src/TaskContext.swift" "$src/Runtime.swift" "$src/HighLoop.swift" ConcurrencyCases.swift PersistentCases.swift
 run_suite Pipeline "$src"/{ToolCalls,Surface,Ingress,Model,Runtime,HighLoop,TaskContext}.swift
 run_suite Voice "$src/Voice.swift"
@@ -31,11 +28,5 @@ if (( $(sw_vers -productVersion | cut -d. -f1) >= 14 )); then
     run_suite Controls "$src"/*.swift
 else
     echo "Skipping Controls (requires macOS 14+)"
-fi
-if [[ -n "${MIMI_DUAL_FIXTURES:-}" ]]; then
-    swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 \
-        -module-cache-path "$tmp/cache" -D MIMI_REALTIME -D MIMI_FRAME_TESTS \
-        "$src"/{ToolCalls,Surface,Ingress,Model,Runtime,HighLoop,TaskContext,SpatialSolver,DualTarget}.swift \
-        DualTargetTests.swift -o "$tmp/dual" && "$tmp/dual" "$MIMI_DUAL_FIXTURES" || failed=1
 fi
 exit "$failed"

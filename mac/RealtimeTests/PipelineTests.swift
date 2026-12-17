@@ -74,7 +74,6 @@ private final class HeldResponse: URLProtocol {
     func post(x: Int, y: Int, source: RTFrame, completion: @escaping (Bool, Double) -> Void) throws {
         fatalError("High fell through to legacy")
     }
-    func snapshot() async throws -> Int? { fatalError("no snapshot requested for desktop") }
     func cancel() {}
     func stop() { onFrame = nil }
 }

@@ -19,11 +19,9 @@ enum RTSpatialSolver {
         let columns: Int
         let windowOrigin: CGPoint
 
-        /// Only the two measured display modes have a known regular grid.
-        /// A different column count (including 1920) must be supplied explicitly.
         init?(screenWidth: Double, windowOrigin: CGPoint, columns: Int? = nil) {
             guard screenWidth.isFinite, screenWidth > 0, windowOrigin.valid else { return nil }
-            let n = columns ?? (screenWidth == 3008 ? 1152 : screenWidth == 2560 ? 1056 : 0)
+            guard let n = columns else { return nil }
             guard n > 0, screenWidth / Double(n) > 0 else { return nil }
             self.screenWidth = screenWidth
             self.columns = n

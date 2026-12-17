@@ -84,7 +84,6 @@ final class RTFrameSlot: @unchecked Sendable {
     func start(onFrame: @escaping (RTFrame) -> Void, onStop: @escaping (String) -> Void) async throws
     func invalidatePending()
     func keyboardGuard() -> @MainActor () -> Bool
-    func snapshot() async throws -> Int?
     func post(command: RTCommand, source: RTFrame, clickWindow: UInt32?, focusGuard: (@MainActor () -> Bool)?,
               motion: @escaping @MainActor (Double,Double,String,Double) -> Void,
               completion: @escaping (Bool,Double) -> Void) throws

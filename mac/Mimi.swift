@@ -6827,18 +6827,6 @@ private final class MimiQuickLookHost: NSObject, WKScriptMessageHandler, QLPrevi
 
 // MARK: - CLI Entrypoints
 
-#if MIMI_REALTIME
-if CommandLine.arguments.contains("--realtime-native") {
-    if #available(macOS 14.0, *) {
-        MainActor.assumeIsolated {
-            RTProduct.runCLI()
-        }
-    } else {
-        fputs("--realtime-native requires macOS 14 or later\n", stderr)
-        exit(1)
-    }
-}
-#endif
 
 if CommandLine.arguments.contains("--probe-mac-confidential") {
     let status = DeviceAttestationHook.capabilityStatus()

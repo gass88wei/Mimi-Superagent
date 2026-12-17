@@ -54,47 +54,7 @@ open "$work/Mimi.app"
 
 ## 验收
 
-以下命令离线运行。矩阵每轮同种子轮换首臂，2–8 臂、1–10 轮，最多 80 次启动。默认只打印 NOT_RUN 计划。交叉实验接受 1–10 个不同种子，每四个种子平衡一次顺序。
-
-```sh
-export PYTHONPATH="$PWD/backend:$PWD"
-bash mac/RealtimeTests/run.sh
-python3 -m unittest tools.realtime.test_native_trials tools.realtime.test_vision_matrix tools.realtime.test_vision_crossover
-python3 -m tools.realtime.vision_matrix --rounds 2 --arm POLICY=full --arm POLICY=full,EDGE=544,FORMAT=jpeg,QUALITY=85
-python3 -m tools.realtime.vision_crossover --seeds 11 22 33 44
-```
-
-可选的跨进程租约测试使用真实钥匙串、随机 UUID 隔离的测试项和虚拟密钥，通过推进模拟时钟验证过期，无需等待两小时。
-
-```sh
-d=$(mktemp -d)
-swiftc -module-cache-path "$d/cache" -swift-version 5 -target arm64-apple-macos12 -D MIMI_REALTIME -D MIMI_FRAME_TESTS mac/Realtime/KeyLease.swift mac/RealtimeTests/KeyLeaseTests.swift -o "$d/test"
-"$d/test" --keychain-process-test
-```
-
-以下命令会实际操作练习靶并产生付费请求。使用新输出目录。仅 native_trials 和 vision_matrix 支持 `--key-lease`，需要有效的本机租约。省略时在交互终端隐藏输入。native_trials 直接执行，矩阵需显式加 `--execute`。原生每次上限 90 秒、240 动作。矩阵遇失败或无独立命中即停，接管后不重试。
-
-```sh
-python3 -m tools.realtime.native_trials --app "$app" --target "$target" --out "$work/native" --seeds 11 --key-lease
-python3 -m tools.realtime.vision_matrix --arm BUFFER=copy --arm BUFFER=pool --execute --app "$app" --target "$target" --out "$work/matrix" --key-lease
-```
-
-冻结的 A/B/C/D 仅用点击协议做基准测试。要在同一练习靶上对照 GUI 工具模式，保持种子和画面配置一致，单独运行以下付费试验。输出独立保存，不计入四臂结果。
-
-```sh
-python3 -m tools.realtime.native_trials --app "$app" --target "$target" --out "$work/native-tools" --seeds 11 --key-lease --native-tools
-```
-
-| 配对臂 | 设计 |
-|---|---|
-| A | 原 visual_test.measure + run_live，PNG 640 |
-| B | 原生采集与 URLSession，legacy37 提示词兼容，PNG 640，关闭预编码 |
-| C | visual_test.measure + Swift RTModel，V2 JPEG 544、质量 85，无点击历史，关闭预编码 |
-| D | 原生 V2 JPEG 544、质量 85，无点击历史，开启预编码 |
-
-A/C 各限 160 次迭代。C 先解码基线 PNG。组间同时改变采集、传输或运行时，不能单独归因于编码。B 必须设置 `EDGE=640`，legacy37 严格要求源帧和唯一一张全幅 PNG 均为 640×640 像素。在已准备 visual_test 的交互终端给交叉命令追加 `--execute --app "$app" --target "$target" --out "$work/cross"`，按提示输入。
-
-Files 仅用于 vision_probe 合成图片探测，远端兼容与清理未保证。仅共享脱敏汇总，不提交密钥、截图、目标文本或原始会话记录。
+旧专用启动器与交叉实验已经退役。历史计分分析保留在 `tools/realtime/native_trials.py`。当前入口和离线验证见 [V3](realtime-vision-v3.md)。
 
 ## 回退
 

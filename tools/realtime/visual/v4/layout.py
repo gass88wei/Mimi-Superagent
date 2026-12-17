@@ -150,20 +150,14 @@ def make(run,dest):
         e=obj('E',k,f'E{j}',0,free(k,r))
         for n in range(10):singles.append(dict(e,level=n))
     assert len(singles)==380
-    # Shuffle singleton trials independently, constrain only adjacency and D parity.
+    # Shuffle singleton trials independently, constrain only D parity.
     shuffle.shuffle(singles)
     order=[]
-    def separated(a,b):
-        return math.hypot(a['cx']-b['cx'],a['cy']-b['cy'])>130
     def arrange(blocks):
         for _ in range(500):
             pending=list(blocks);shuffle.shuffle(pending)
-            prev=order[-1] if order else None;part=[]
-            while pending:
-                k=next((i for i,q in enumerate(pending) if not prev or separated(prev,q[0])),None)
-                if k is None:break
-                part.extend(pending.pop(k));prev=part[-1]
-            if not pending and sum(1 for i,e in enumerate(part) if e['kind']=='approach' and i%2)==len([e for e in part if e['kind']=='approach'])//2:
+            part=[item for block in pending for item in block]
+            if sum(1 for i,e in enumerate(part) if e['kind']=='approach' and i%2)==len([e for e in part if e['kind']=='approach'])//2:
                 return part
         raise RuntimeError('schedule')
     for rep in range(2):

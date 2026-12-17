@@ -44,7 +44,8 @@ def main(folder):
         w=csv.writer(f,lineterminator="\n")
         w.writerow("run case group level method pred_x pred_y observed_x observed_y dx dy residual_pt exact".split())
         for c in clicks:
-            m=np.asarray(Image.open(folder/"frames"/(c["case"]+".png")))[:,:,2]>205
+            m=np.asarray(Image.open(folder/"frames"/(c["case"]+".png")).convert("RGB"))
+            m=np.any(m!=m[0,0],axis=2)
             width=int(c["screen_w"])
             origin=np.array([float(c["origin_x"]),float(c["origin_y"])])
             observed=np.array([float(c["x"]),float(c["y"])])

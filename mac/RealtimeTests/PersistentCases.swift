@@ -26,7 +26,6 @@ extension RuntimeTests {
         let r = RTRuntime(
             surface: s, model: m, goal: "continuous", adapter: adapter,
             emit: { events.append($0) }, confirm: { _, _ in true })
-        s.onSnapshot = { fatalError("snapshot in streaming session") }
         try await r.start()
         let task = r.context
         s.frame(RTFrame(seq: 1, scene: 1))

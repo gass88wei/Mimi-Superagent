@@ -1,3 +1,5 @@
+> 历史专项记录。预设双峰追踪器和专用启动入口已退役。相关数字不代表通用 GUI 性能，撤回据此作出的通用速度对比。
+
 # 持久任务双峰靶 · 60 秒实机结果
 
 2026-12-17，同一台 Mac，3008×1692 pt、2×、60 Hz。固定代码 [0a5ddab](https://github.com/mor765504-gif/Mimi-Superagent/commit/0a5ddab83ea1eadc1d6ca3cc30b8bc609f9ea39a)，执行时 HEAD 为 771a94f，两者在 mac 和 tools 下无差异。使用与[上一版](../v4/slq/dual60.md)相同的原生靶窗二进制和[播放序列](../v4/slq/dual60-order.csv)。应用可执行文件 SHA-256 为 5fe4225d1dfbf5c859c5a4f0319ff61d7cff81107d08d433bfccf23b549605b0，MimiTarget 为 8b68e46e0b93a39847739690d9ab60ee7f3a1ea0b6085205ed8f109d7df219f5。

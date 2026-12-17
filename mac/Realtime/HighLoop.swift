@@ -12,8 +12,6 @@ import QuartzCore
     var historyOnly: RTHighLoop.Batch?
     var outstanding = [Int: RTHighLoop.Input]()
     var feedback = [Int: RTHighLoop.Input]()
-    var unchangedClicks = Set<RTHighLoop.Pixel>()
-    var rejectedClicks = Set<RTHighLoop.Pixel>()
     // A goal change revokes authority but does not undo physical effects.
     var unverifiedClicks = [RTHighLoop.Pixel: Double]()
     var local: RTPlannedAction?
@@ -50,7 +48,7 @@ import QuartzCore
         let source: RTFrame
         let goal: String
         let focus: @MainActor () -> Bool
-        var approval, observation: Task<Void, Never>?
+        var approval: Task<Void, Never>?
         var queue = [RTCommand]()
         var cursor = 0
         // One entry for each submitted command, even when the scope is unknown.
@@ -59,11 +57,8 @@ import QuartzCore
         var reconciled = false
         var last: Input?
         var terminal: String?
-        var checked = false
-        var fresh: RTFrame?
         var childAttempted = false
         var promoted = false
-        var rejected: Pixel?
 
         init(
             _ id: Int, _ revision: Int, _ source: RTFrame, _ goal: String,
@@ -78,7 +73,6 @@ import QuartzCore
 
         func cancel() {
             request.cancel()
-            observation?.cancel()
             approval?.cancel()
         }
     }
@@ -323,8 +317,6 @@ import QuartzCore
             // The session owns history. A correction revokes execution
             // authority without erasing completed turns or unresolved L1s.
             parked = nil
-            queue.unchangedClicks.removeAll()
-            queue.rejectedClicks.removeAll()
             retireFeedback()
         }
         kick()
@@ -346,8 +338,6 @@ import QuartzCore
             for (point, at) in Array(queue.unverifiedClicks)
             where sample.shown > at && !prior.agrees(with: sample, x: point.x, y: point.y) {
                 queue.unverifiedClicks.removeValue(forKey: point)
-                queue.unchangedClicks.remove(point)
-                queue.rejectedClicks.remove(point)
             }
         }
         track(sample)
@@ -414,7 +404,7 @@ import QuartzCore
         let id = task.requestID
         watch(parent == nil ? nil : sample)
         let check: @MainActor () -> Bool
-        if model.gridOnly { check = { true } } else { check = surface.keyboardGuard() }
+        check = surface.keyboardGuard()
         let turn = Batch(id, revision, sample, goal, focus: check)
         if let parent {
             parent.childAttempted = true
@@ -590,8 +580,6 @@ import QuartzCore
         task.lastTrigger = nil
         task.semantic = nil
         queue.unverifiedClicks.removeAll()
-        queue.unchangedClicks.removeAll()
-        queue.rejectedClicks.removeAll()
         invalidate()
         parked = nil
         retireFeedback(all: true)
@@ -813,7 +801,7 @@ import QuartzCore
             launch(frame, note: note)
             return
         }
-        guard final, !model.onDemand || turn.request.result != nil else { return }
+        guard final else { return }
         if let parent = queue.closing {
             if let result = parent.request.result {
                 guard reconcile(parent, result) else { return }
@@ -850,7 +838,7 @@ import QuartzCore
             }
         }
         guard turn.approval == nil else { return }
-        if let input = turn.last, !turn.stale, turn.terminal == nil, !model.onDemand,
+        if let input = turn.last, !turn.stale, turn.terminal == nil,
             !turn.childAttempted, input.changed(frame),
             turn.request.result == nil || !queue.outstanding.isEmpty
         {
@@ -876,15 +864,9 @@ import QuartzCore
             kick()
             return
         }
-        if model.gridOnly && model.onDemand && turn.last != nil && !turn.checked
-            && queue.successor == nil
-            && turn.request.result != nil && !(turn.last?.changed(frame) ?? false)
-        {
-            refreshGrid(turn)
-        }
         guard let result = turn.request.result else { return }
         guard reconcile(turn, result) else { return }
-        if turn.terminal == "done" && !model.gridOnly {
+        if turn.terminal == "done" {
             end("done")
             return
         }
@@ -902,40 +884,9 @@ import QuartzCore
             }
             discardSuccessor()
         }
-        if model.gridOnly, turn.cursor == 0, let point = turn.rejected {
-            if !turn.checked {
-                if model.onDemand { refreshGrid(turn) } else { park(turn, on: frame) }
-                return
-            }
-            guard turn.fresh != nil else { return }
-            turn.cancel()
-            launch(
-                frame,
-                note:
-                    "The proposed point (\(point.x),\(point.y)) was withheld. It repeats an unresolved click. Inspect this new capture for a different target location."
-            )
-            return
-        }
-        if (!model.gridOnly && turn.terminal != nil) || turn.cursor == 0 {
+        if turn.terminal != nil || turn.cursor == 0 {
             park(turn, on: turn.terminal == "stop" ? frame : turn.source)
             return
-        }
-        if model.gridOnly, let input = turn.last {
-            if input.changed(frame) {
-                queue.unchangedClicks.remove(input.point)
-                queue.rejectedClicks.remove(input.point)
-            } else if let fresh = turn.fresh {
-                queue.unchangedClicks.insert(input.point)
-                log("unchanged_after_input", turn, ["action_id": input.id, "frame_seq": fresh.seq])
-                let note =
-                    "Independent observation after click at (\(input.point.x),\(input.point.y)) in source pixels: no visible effect. Re-examine the full image and correct the location. Never repeat that point on unchanged pixels."
-                turn.cancel()
-                launch(frame, note: note)
-                return
-            } else {
-                if model.onDemand && !turn.checked { refreshGrid(turn) }
-                return
-            }
         }
         turn.cancel()
         launch(frame)
@@ -947,34 +898,7 @@ import QuartzCore
         watch(nil)
         parked = sample
         log("waiting_for_frame", turn)
-        if model.gridOnly && frame?.changed(from: sample) != true {
-            log("grid_unresolved", turn)
-        }
         kick()
-    }
-
-    private func refreshGrid(_ turn: Batch) {
-        guard model.onDemand else { return }
-        turn.checked = true
-        let before = frame?.seq ?? turn.source.seq
-        log("observation_requested", turn)
-        turn.observation = Task { [weak self, weak turn] in
-            guard let self, let turn, self.queue.owner === turn else { return }
-            do {
-                let captured = try await self.surface.snapshot()
-                guard !Task.isCancelled, self.queue.owner === turn, !self.stopped else { return }
-                self.drain()
-                // A stream frame may race the one-shot request. Only a successful
-                // explicit acquisition, or a newer frame, can establish no change.
-                if let captured, captured > before, let sample = self.frame, sample.seq >= captured {
-                    turn.fresh = sample
-                }
-                self.kick()
-            } catch {
-                guard self.queue.owner === turn, !Task.isCancelled else { return }
-                self.end("capture_failed")
-            }
-        }
     }
 
     private func reconcile(_ turn: Batch, _ result: RTDecision) -> Bool {
@@ -998,7 +922,7 @@ import QuartzCore
     }
 
     private func independentWindow(parent: Batch, child: Batch) -> UInt32? {
-        guard surface.canPipelineClicks, !model.onDemand, !model.gridOnly,
+        guard surface.canPipelineClicks,
             final, !parent.stale, parent.terminal == nil, !child.stale,
             parent.revision == revision, child.revision == revision,
             queue.outstanding.values.allSatisfy({ $0.request == child.id }),
@@ -1020,7 +944,7 @@ import QuartzCore
 
     private func canSend(_ command: RTCommand, in turn: Batch) -> Bool {
         if queue.outstanding.isEmpty { return true }
-        guard surface.canPipelineClicks, !model.gridOnly, !model.onDemand,
+        guard surface.canPipelineClicks,
             command.op == "click"
         else { return false }
         if surface.desktop {
@@ -1047,11 +971,6 @@ import QuartzCore
         if command.op == "click" && queue.unverifiedClicks[Pixel(x: command.x, y: command.y)] != nil {
             return false
         }
-        if command.op == "click" && model.gridOnly {
-            if turn.cursor > 0 || queue.unchangedClicks.contains(Pixel(x: command.x, y: command.y)) {
-                return false
-            }
-        }
         if command.op == "click",
             queue.feedback.values.contains(where: {
                 $0.revision == revision && $0.command.op == "click" && $0.command.x == command.x
@@ -1077,13 +996,6 @@ import QuartzCore
             self.drain()
             guard let approved, self.valid(command, in: turn) else {
                 turn.stale = true
-                let point = Pixel(x: command.x, y: command.y)
-                if self.model.gridOnly && command.op == "click" && turn.cursor == 0
-                    && self.queue.unchangedClicks.contains(point)
-                    && self.queue.rejectedClicks.insert(point).inserted
-                {
-                    turn.rejected = point
-                }
                 self.discardSuccessor()
                 self.log("stale", turn)
                 self.kick()
@@ -1166,8 +1078,6 @@ import QuartzCore
             turn.cursor += 1
             turn.last = input
             turn.childAttempted = false
-            turn.checked = false
-            turn.fresh = nil
         } else if let target = task.vision.registry.target {
             task.lastTrigger = (target.id, target.actionKey, task.vision.registry.epoch)
         }
@@ -1181,12 +1091,12 @@ import QuartzCore
         queue.feedback[input.id] = input
         report(
             "post", input,
-            (command.spatial ?? [:]).reduce(into: [String: Any]()) { $0[$1.key] = $1.value }.merging([
+            [
                 "x": command.x, "y": command.y, "op": command.op,
                 "independent": command.independentClick, "sealed": command.dispatch == "independent_last",
                 "scope_verified": window != nil, "pipelined": pipelined, "early": queue.closing != nil,
                 "x2": command.x2, "y2": command.y2, "at": input.posted, "ordinal": ordinal,
-            ]) { _, new in new })
+            ])
         kick()
     }
 

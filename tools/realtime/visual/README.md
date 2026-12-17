@@ -15,28 +15,6 @@
 - **分段**　Mimi 的 35 次命中，从新格首帧至发起截图平均 298.7 ms（等待上次驱动调用返回），截图与准备 156.2 ms，模型请求至完整动作 840.7 ms，重新截图及校验 142.1 ms，调度至靶窗收到按下 222.8 ms。时间均含各段软件开销。模型段含网络，不能视为纯推理耗时。第 36 格有一次截止线附近的操作，未在计时窗口内命中。
 - **范围**　第一次试运行在热身后遇到 Metal 零时间戳，整轮弃用。最终两次均使用上面的系统帧时钟。校准点按、热身和失败尝试都没有混入正式成绩。未测试冷启动、真实业务应用或端到端语音。参考 [OpenAI 官方演示](https://openai.com/index/meet-skydive/) 的视觉事件口径和网格。该视频的 276 ms 和 178 ms 来自其他环境，不参与本机比值。系统盘外的模型、访问凭证、私人桌面截图均未纳入此记录。
 
-## 复跑
+## 历史数据
 
-在仓库根目录使用已安装 tools/realtime/requirements.txt 的 Python 3.12 和 macOS 工具链。先执行下列命令。只使用受控测试窗口。请勿在录制过程中手动点击或并行操作其他应用。
-
-```sh
-export PYTHONPATH="$PWD/backend:$PWD"
-OUT="$(mktemp -d /tmp/mimi-visual.XXXXXX)"
-swiftc -O tools/realtime/MimiTarget.swift -o "$OUT/MimiTarget"
-SEED="$(python -c 'import secrets; print(secrets.randbits(63))')"
-echo "$OUT $SEED"
-"$OUT/MimiTarget" "$SEED" > "$OUT/sky-board.jsonl"
-```
-
-启动 Skydive 文字会话，要求仅用鼠标连续点击网格中蓝色方块的中心，直到 60 秒结束，方块消失立即停止。手动停止会话，确认靶窗日志以 complete 结束。关闭任何遮挡靶格的窗口。若 165 秒内未完成，或按 Esc 退出，不能计分。
-
-下一轮在另一终端配置相同的 PYTHONPATH 和 OUT，运行 `python -m tools.realtime.visual_test --serve --out "$OUT"` 并在隐藏提示中输入密钥。等本地套接字就绪后在原终端执行下列命令。模型请求按使用量计费。光效旁窗要求主屏有足够宽度。若驱动未被授权，先用原生系统流程处理权限。
-
-```sh
-python -m tools.realtime.visual_test --target "$OUT/MimiTarget" --seed "$SEED" --out "$OUT" --overlay
-python -m tools.realtime.visual_test --summary "$OUT/sky-board.jsonl"
-python -m tools.realtime.visual_test --summary "$OUT/mimi-board.jsonl"
-python tools/realtime/visual/export_replay.py "$OUT/1217-replay.html"
-```
-
-最后一条命令导出本次固定日期的离线双栏回放。原始时间已转为相对毫秒，坐标为左上角起算的窗口点，行列从 1 开始。最后一格位置按同一种子重建。演示模板需要导出后打开。
+旧启动器已移除。原始计分记录仍可通过 `python -m tools.realtime.visual_test --summary FILE.jsonl` 复算。历史数据只对应当时的靶场与实现。

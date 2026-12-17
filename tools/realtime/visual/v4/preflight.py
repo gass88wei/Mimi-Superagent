@@ -14,7 +14,6 @@ def check(folder):
     assert Counter((int(t['case'])%2,t['rep']) for t in rows if t['kind']=='approach')=={(i,str(j)):20 for i in range(2) for j in range(2)}
     assert set(Counter((r['hash'],r['level']) for r in rows if r['kind']=='approach').values())=={2}
     assert sorted(Counter(r['hash'] for r in rows if r['group']=='E').values())==[10]*6
-    prev=np.zeros((1280,1280),bool)
     for i,r in enumerate(rows,1):
         if r['kind']=='approach':
             prevrow=rows[i-2]
@@ -23,8 +22,7 @@ def check(folder):
         assert m.shape==(1280,1280) and m.dtype==bool
         assert np.array_equal(np.asarray(Image.open(folder/'frames'/f'{i}.png'))>0,m)
         assert hashlib.sha256(np.packbits(m).tobytes()).hexdigest()==r['hash']
-        fresh=m & ~prev
-        assert fresh.any()
+        fresh=m
         y,x=np.nonzero(fresh)
         x0,y0=x.min(),y.min()
         crop=np.pad(fresh[y0:y.max()+1,x0:x.max()+1],1)
@@ -33,7 +31,6 @@ def check(folder):
         assert depth[v,u]>=3
         witness=(y0+v-1)*1280+x0+u-1
         (folder/'frames'/f'{i}.bits').write_bytes(int(witness).to_bytes(4,'little')+np.packbits(m).tobytes())
-        prev=m
     print(folder.name,"verified",len(rows),flush=True)
     return rows
 

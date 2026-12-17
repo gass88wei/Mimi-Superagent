@@ -24,14 +24,10 @@ swiftc tools/realtime/MimiTarget.swift -o "$target"
 "$target" --check-layout
 # Skydive 单独启动靶窗，仅将点击要求发给 Skydive
 "$target" "$seed" --moving > "$out/sky-board.jsonl"
-# Mimi 真实请求会消耗 API 用量，app 为 Mimi 可执行文件的绝对路径
-PYTHONPATH=backend:. python3 -m tools.realtime.native_trials --app "$app" --target "$target" \
-  --out "$out/mimi" --seeds "$seed" --grounding moving --key-lease
-PYTHONPATH=backend:. python3 -m tools.realtime.visual.grounding "$out/mimi/round-1/board.jsonl"
 PYTHONPATH=backend:. python3 -m tools.realtime.visual.grounding "$out/sky-board.jsonl"
 ```
 
-固定窗分别改为 `--fixed` 和 `--grounding fixed`。使用新的输出目录。Mimi 默认原生采集，另跑 `--vision-edge 640` 时只改变编码长边，用 runtime 中的 image_width、image_height 确认。Skydive 的内部输入大小未受控。原基准不加新参数。每轮热身后计分 60 秒，按尺寸报告可见数、首击命中、实际尝试、点击数、完成数、未完成、首次中心误差中位数和命中耗时中位数。未跑满的轮次不出完整成绩。靶外点击不可观测。移动窗测单窗口坐标映射，不测后台隔离。
+固定窗使用 `--fixed`。旧版 Mimi 专用测试入口已退役。
 
 ## 验证范围
 

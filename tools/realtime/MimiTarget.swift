@@ -15,7 +15,6 @@ func emit(_ event: String, _ fields: [String: Any] = [:]) {
 struct Layout {
   var seed: UInt64
   var sizes = [Int]()
-  var previous = CGRect.null
   mutating func sample(_ count: Int) -> Int {
     seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
     return Int((seed >> 32) % UInt64(count))
@@ -24,12 +23,7 @@ struct Layout {
     if !warmup && sizes.isEmpty { sizes = [4,8,16,32] }
     let index = warmup ? 0 : sample(sizes.count)
     let size = warmup ? 32 : sizes.remove(at:index)
-    var box: CGRect
-    repeat {
-      box = CGRect(x:8+sample(625-size), y:8+sample(625-size), width:size, height:size)
-    } while previous.insetBy(dx:-2,dy:-2).intersects(box)
-    previous = box
-    return box
+    return CGRect(x:8+sample(625-size), y:8+sample(625-size), width:size, height:size)
   }
 }
 
@@ -43,9 +37,8 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
   var traceDirectory: URL?
   var v4: URL?
   var v4Count = 0
-  var timedDual = false
   func loadTrial() throws {
-    guard let base = v4?.appendingPathComponent(String(timedDual ? turn % v4Count + 1 : turn)) else { return }
+    guard let base = v4?.appendingPathComponent(String(turn)) else { return }
     let mask = try Data(contentsOf:base.appendingPathExtension("bits"))
     guard mask.count == 204804, let image = NSImage(contentsOf:base.appendingPathExtension("png")) else {
       throw CocoaError(.fileReadCorruptFile)
@@ -59,17 +52,21 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
   }
   var currentShape: Int { v4 == nil ? turn-1 : 0 }
   let writer = DispatchQueue(label:"mimi.trace.frames")
+  // Fixture masks have a uniform background in the outer margin.
+  func foreground(_ data: Data, _ offset: Int) -> Bool {
+    data[offset] != data[0] || data[offset+1] != data[1] || data[offset+2] != data[2]
+  }
   func loadShapes(_ directory: URL, count:Int = 42) throws {
     for id in 1...count {
       let base = directory.appendingPathComponent(String(id))
       let mask = try Data(contentsOf:base.appendingPathExtension("bgra"))
       guard mask.count == 640*640*4, let image = NSImage(contentsOf:base.appendingPathExtension("png")),
-            let index = stride(from:0,to:mask.count,by:4).first(where:{ mask[$0] > 205 })
+            let index = stride(from:0,to:mask.count,by:4).first(where:{ foreground(mask,$0) })
       else { throw CocoaError(.fileReadCorruptFile) }
-      // Pick an interior blue pixel for the independent SCStream clock.
+      // Pick an interior foreground pixel for the independent SCStream clock.
       let point = stride(from:index,to:mask.count,by:4).first { i in
         i >= 2564 && i+2564 < mask.count &&
-        [-2564,-2556,0,2556,2564].allSatisfy { mask[i+$0] > 205 }
+        [-2564,-2556,0,2556,2564].allSatisfy { foreground(mask,i+$0) }
       } ?? index
       shapes.append((image,mask,CGRect(x:(point/4)%640,y:point/2560,width:1,height:1)))
     }
@@ -93,16 +90,26 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     var info = mach_timebase_info_data_t()
     mach_timebase_info(&info)
     let stamp = Double(raw) * Double(info.numer) / Double(info.denom) / 1e9
-    guard stamp >= requested - 0.005 && abs(CACurrentMediaTime() - stamp) < 1 else { return }
+    guard stamp >= requested && abs(CACurrentMediaTime() - stamp) < 1 else { return }
     CVPixelBufferLockBaseAddress(image, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
     let x = Int(tile.midX * CGFloat(CVPixelBufferGetWidth(image)) / bounds.width)
     let y = Int(tile.midY * CGFloat(CVPixelBufferGetHeight(image)) / bounds.height)
     let pix = CVPixelBufferGetBaseAddress(image)!.assumingMemoryBound(to: UInt8.self)
     let i = y * CVPixelBufferGetBytesPerRow(image) + x * 4
-    guard pix[i] > 205 && pix[i + 1] > 110 && pix[i + 2] < 155 else { return }
+    // Compare the witness against background samples outside the grid lines.
+    let row = CVPixelBufferGetBytesPerRow(image)
+    let w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image)
+    let dx = max(1,w/160), dy = max(1,h/160)
+    guard w > dx, h > dy else { return }
+    let corners = [(dx,dy),(w-dx,dy),(dx,h-dy),(w-dx,h-dy)]
+    let matches = corners.filter { u,v in
+      let ref = v*row + u*4
+      return (0..<3).allSatisfy { pix[ref+$0] == pix[i+$0] }
+    }
+    guard matches.count < 2 else { return }
     shown = stamp
-    if turn == 1 && (shapes.isEmpty || timedDual) {
+    if turn == 1 && shapes.isEmpty {
       deadline = stamp + 60
       DispatchQueue.main.asyncAfter(deadline: .now() + max(0, self.deadline - CACurrentMediaTime()))
       { self.finish("complete") }
@@ -231,7 +238,6 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     if traceDirectory != nil { writer.sync {} }
     emit(why, ["hits": hits, "misses": misses, "turn": turn, "deadline": deadline])
     if why == "complete" {
-      if timedDual { window?.orderOut(nil) }
       drawTile(-1)
       DispatchQueue.main.asyncAfter(deadline: .now() + 3) { NSApp.terminate(nil) }
     } else {
@@ -243,7 +249,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     turn += 1
     shown = 0
     if v4 != nil {
-      guard timedDual || turn <= v4Count else { finish("complete"); return }
+      guard turn <= v4Count else { finish("complete"); return }
       do { try loadTrial() } catch { finish("bad_fixture"); return }
       drawTile(turn)
       return
@@ -265,11 +271,8 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
       drawTile(turn)
       return
     }
-    let prev = square
-    repeat {
-      seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-      square = Int(seed >> 56)
-    } while prev == square
+    seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+    square = Int(seed >> 56)
     tile = CGRect(x:(square % 16)*40, y:(square / 16)*40, width:40, height:40)
     drawTile(square)
   }
@@ -286,7 +289,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
     NSColor(srgbRed: 0.10, green: 0.12, blue: 0.17, alpha: 1).setFill()
     bounds.fill()
     if v4 != nil || !shapes.isEmpty {
-      if !finished && (timedDual || turn > 0) && !shapes.isEmpty {
+      if !finished && (turn > 0) && !shapes.isEmpty {
         shapes[currentShape].image.draw(in:bounds,from:.zero,operation:.copy,fraction:1,respectFlipped:true,hints:nil)
       }
       return
@@ -321,15 +324,7 @@ class Board: NSView, SCStreamOutput, SCStreamDelegate {
         let i = Int(p.y*2)*1280 + Int(p.x*2)
         blue = (shapes[0].mask[4+i/8] & (128 >> (i%8))) != 0
       } else {
-        blue = shapes[turn-1].mask[(Int(p.y)*640+Int(p.x))*4] > 205
-      }
-      if timedDual {
-        emit("down",["turn":turn,"x":p.x,"y":p.y,"correct":blue,"shown":shown,"down":now,"input":event.timestamp])
-        if turn > 0 {
-          if blue { hits += 1 } else { misses += 1 }
-        }
-        if blue { next() }
-        return
+        blue = foreground(shapes[turn-1].mask,(Int(p.y)*640+Int(p.x))*4)
       }
       if blue { hits += 1 } else { misses += 1 }
       if traceDirectory != nil { traceEvent(event,kind:"input_source") }
@@ -370,9 +365,8 @@ if CommandLine.arguments.contains("--check-layout") {
   for _ in 0..<100 {
     var sizes = Set<Int>()
     for _ in 0..<4 {
-      let last = layout.previous
       let box = layout.next(warmup:false)
-      precondition(!box.intersects(last) && CGRect(x:0,y:0,width:640,height:640).contains(box))
+      precondition(CGRect(x:0,y:0,width:640,height:640).contains(box))
       sizes.insert(Int(box.width))
     }
     precondition(sizes == [4,8,16,32])
@@ -400,15 +394,6 @@ window.title = "Mimi Visual Reaction"
 let board = Board(frame: NSRect(origin: .zero, size: rect.size))
 board.seed = UInt64(CommandLine.arguments[1])!
 let mode = CommandLine.arguments.dropFirst(2).first
-if mode == "--dual60" {
-  guard CommandLine.arguments.count == 4 else { exit(2) }
-  let dir=URL(fileURLWithPath:CommandLine.arguments[3])
-  let count=try FileManager.default.contentsOfDirectory(atPath:dir.path).filter{$0.hasSuffix(".bits")}.count
-  guard count>1 else { exit(2) }
-  board.v4=dir
-  board.v4Count=count
-  board.timedDual=true
-}
 if mode == "--trace-shapes" || mode == "--v4" {
   guard CommandLine.arguments.count == 6,
         let n=Int(CommandLine.arguments[4]), n>0 else { exit(2) }

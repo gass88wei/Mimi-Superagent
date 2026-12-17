@@ -246,9 +246,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   private let workspace: [UInt32:Int32]
   private var workspaceFrames = [UInt32:CGRect]() // frozen before starting capture
   private var keyboardWindow: UInt32? // main thread, set by a directed click
-  private let onDemand, gridOnly, grounding: Bool
   private let deadline: @Sendable () -> Double?
-  private var snapshotSource: (SCContentFilter, SCStreamConfiguration)?
   private var generation = 0
   private let binding = UUID()
   private let marker = Int64.random(in: 1...Int64.max)
@@ -267,14 +265,11 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   // Main run loop only.
   private var tap: CFMachPort?
 
-  init(pid: Int32, windowID: UInt32, displayID: CGDirectDisplayID? = nil, onDemand: Bool = false, gridOnly: Bool = false, grounding: Bool = false, workspace: [UInt32:Int32] = [:],
+  init(pid: Int32, windowID: UInt32, displayID: CGDirectDisplayID? = nil, workspace: [UInt32:Int32] = [:],
        deadline: @escaping @Sendable () -> Double? = { nil }) {
     self.deadline = deadline
-    self.gridOnly = gridOnly
-    self.grounding = gridOnly && grounding
     self.displayID = displayID
     self.workspace = workspace
-    self.onDemand = onDemand
     self.pid = pid
     self.windowID = windowID
     super.init()
@@ -316,7 +311,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       stopHandler = onStop
     }
     do {
-      guard workspace.isEmpty || (displayID != nil && !gridOnly) else { throw SurfaceError.configuration }
+      guard workspace.isEmpty || (displayID != nil) else { throw SurfaceError.configuration }
       try await monitor()
       let list = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
       let filter: SCContentFilter
@@ -349,9 +344,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       }
       guard rect.width >= 1, rect.height >= 1, valid(rect) else { throw SurfaceError.target }
       let config = SCStreamConfiguration()
-      // The independent board scores in its 640-point coordinates. Everywhere
-      // else retain the native capture resolution until explicit user scaling.
-      let scale: CGFloat = gridOnly && !grounding ? 1 : CGFloat(filter.pointPixelScale)
+      let scale: CGFloat = CGFloat(filter.pointPixelScale)
       guard scale.isFinite, scale > 0 else { throw SurfaceError.configuration }
       config.width = max(1, Int((rect.width * scale).rounded()))
       config.height = max(1, Int((rect.height * scale).rounded()))
@@ -359,21 +352,19 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       config.pixelFormat = kCVPixelFormatType_32BGRA
       config.showsCursor = false
       config.ignoreShadowsSingleWindow = true
-      let session = onDemand ? nil : SCStream(filter: filter, configuration: config, delegate: self)
-      try session?.addStreamOutput(self, type: .screen, sampleHandlerQueue: capture)
+      let session = SCStream(filter: filter, configuration: config, delegate: self)
+      try session.addStreamOutput(self, type: .screen, sampleHandlerQueue: capture)
       try lock.withLock {
         guard !closed else { throw SurfaceError.inactive }
         bounds = rect
-        if onDemand { snapshotSource = (filter, config) }
         stream = session
       }
-      if onDemand { try await snapshot() }
-      else { try await session?.startCapture() }
+      try await session.startCapture()
       let timer = DispatchSource.makeTimerSource(queue: input)
       timer.schedule(deadline: .now(), repeating: .milliseconds(250))
       timer.setEventHandler { [weak self] in
         guard let self else { return }
-        if self.grounding ? self.taskBounds(rect) == nil : !self.valid(rect) { self.finish("target_lost") }
+        if !self.valid(rect) { self.finish("target_lost") }
       }
       timer.resume()
       let cancelled = lock.withLock {
@@ -384,7 +375,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       }
       if cancelled {
         timer.cancel()
-        try? await session?.stopCapture()
+        try? await session.stopCapture()
         throw SurfaceError.inactive
       }
     } catch {
@@ -394,26 +385,6 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   }
 
   func invalidatePending() { lock.withLock { generation += 1 } }
-
-  @discardableResult func snapshot() async throws -> Int? {
-    guard let (filter, config) = lock.withLock({ snapshotSource }) else { throw SurfaceError.inactive }
-    let requested = CACurrentMediaTime()
-    let sample = try await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config)
-    try Task.checkCancellation()
-    guard let image = sample.imageBuffer else { throw SurfaceError.encoding }
-    let now = CACurrentMediaTime()
-    let shown = Self.displayTime(sample) ?? now
-    // The stream and an independent post-click observation share one
-    // sequence allocator. Never regress to an older pixel buffer.
-    return try capture.sync {
-      if let previous = lock.withLock({ latest }), previous.shown > shown {
-        if previous.received >= requested { return previous.seq }
-        throw SurfaceError.encoding
-      }
-      guard accept(image, shown: shown, received: now, explicit: true) else { throw SurfaceError.encoding }
-      return lock.withLock { latest?.seq }
-    }
-  }
 
   func cancel() { finish(nil) }
   func stop() { finish(nil) }
@@ -427,7 +398,6 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     observer?.cancel()
     observer = nil
     stream = nil
-    snapshotSource = nil
     latest = nil
     frameHandler = nil
     stopHandler = nil
@@ -461,7 +431,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     _ = accept(image, shown: shown, received: received)
   }
 
-  private func accept(_ image: CVPixelBuffer, shown: Double, received: Double, explicit: Bool = false) -> Bool {
+  private func accept(_ image: CVPixelBuffer, shown: Double, received: Double) -> Bool {
     guard let mode else { return false }
     let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
     let stride = CVPixelBufferGetBytesPerRow(image)
@@ -473,10 +443,10 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     var frame = RTFrame(seq: (previous?.seq ?? 0) + 1, shown: shown, received: received,
       width: width, height: height, binding: binding, stride: stride, pixels: data)
     let initialBounds = lock.withLock { bounds }
-    guard let captureBounds = taskBounds(initialBounds) else { return false }
+    let captureBounds = initialBounds
     frame.captureBounds = captureBounds
     frame.displayBounds = CGDisplayBounds(displayID ?? CGMainDisplayID())
-    guard explicit || onDemand || mode.deliver(frame, after: previous) else { return false }
+    guard mode.deliver(frame, after: previous) else { return false }
     lock.lock()
     guard !closed else { lock.unlock(); return false }
     latest = frame
@@ -528,20 +498,6 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value:Int64(window))
     }
     event.postToPid(owner)
-  }
-
-  // The benchmark may translate its own window only between targets.
-  // Read its current origin immediately before mapping a local click.
-  // valid(_:at:) repeats the bounds and occlusion check before posting.
-  private func taskBounds(_ original: CGRect) -> CGRect? {
-    guard grounding else { return original }
-    guard let row = (CGWindowListCopyWindowInfo(.optionIncludingWindow,windowID) as? [[String:Any]])?.first,
-          row[kCGWindowNumber as String] as? UInt32 == windowID,
-          row[kCGWindowOwnerPID as String] as? Int32 == pid,
-          row[kCGWindowIsOnscreen as String] as? Bool == true,
-          let data = row[kCGWindowBounds as String] as? NSDictionary,
-          let area = CGRect(dictionaryRepresentation:data), area.size == original.size else { return nil }
-    return area
   }
 
   // Front to back. Even a recognized display surface needs a separate mouse-down hit test.
@@ -680,7 +636,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   }
 
   var desktop: Bool { displayID != nil }
-  var canPipelineClicks: Bool { !gridOnly }
+  var canPipelineClicks: Bool { true }
 
   // For pipelining only. An ordinary cross-app click is still possible on
   // the ordered path, but never treat a change of foreground window as independent.
@@ -723,7 +679,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
             motion: @escaping @MainActor (Double, Double, String, Double) -> Void = { _,_,_,_ in },
             completion: @escaping (Bool, Double) -> Void) throws {
     if c.op == "click" && c.modifiers.isEmpty {
-      try plainClick(x:c.x, y:c.y, source:source, clickWindow:clickWindow, spatial:c.spatial, completion:completion)
+      try plainClick(x:c.x, y:c.y, source:source, clickWindow:clickWindow, completion:completion)
       return
     }
     let (rect, ticket) = try lock.withLock {
@@ -919,7 +875,6 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
   // Both scopes post a complete down/up pair before returning on MainActor.
   // Desktop clicks use global Quartz coordinates, without a synthetic window ID.
   private func plainClick(x: Int, y: Int, source: RTFrame, clickWindow: UInt32?,
-                          spatial: [String:Double]? = nil,
                           completion: @escaping (Bool, Double) -> Void) throws {
     let (rect, ticket) = try lock.withLock {
       guard !closed, source.binding == binding, let latest, source.agrees(with: latest, x: x, y: y)
@@ -927,21 +882,10 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       return (bounds, generation)
     }
     let send: @MainActor () -> Void = { [self] in
-      guard let rect = taskBounds(rect),
-            source.displayBounds.isNull || source.displayBounds == CGDisplayBounds(displayID ?? CGMainDisplayID()),
+      guard source.displayBounds.isNull || source.displayBounds == CGDisplayBounds(displayID ?? CGMainDisplayID()),
             source.captureBounds.isNull || source.captureBounds == rect else { completion(false,0); return }
-      let point: CGPoint
-      if let spatial {
-        guard gridOnly, grounding, !desktop, spatial["slq_ox"] == rect.minX, spatial["slq_oy"] == rect.minY,
-              let px=spatial["slq_x"], let py=spatial["slq_y"],
-              floor(px*Double(source.width)/rect.width)==Double(x),
-              floor(py*Double(source.height)/rect.height)==Double(y)
-        else { completion(false,0); return }
-        point=CGPoint(x:rect.minX+px,y:rect.minY+py)
-      } else {
-        point=CGPoint(x:rect.minX+(CGFloat(x)+0.5)*rect.width/CGFloat(source.width),
-                      y:rect.minY+(CGFloat(y)+0.5)*rect.height/CGFloat(source.height))
-      }
+      let point = CGPoint(x:rect.minX+(CGFloat(x)+0.5)*rect.width/CGFloat(source.width),
+                          y:rect.minY+(CGFloat(y)+0.5)*rect.height/CGFloat(source.height))
       guard rect.contains(point),
         let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
         let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
@@ -967,8 +911,7 @@ final class RTSurface: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
       guard workspace.isEmpty || (owner != nil && (clickWindow == nil || clickWindow == route))
       else { completion(false,0); return }
       let time: Double = lock.withLock {
-        guard !closed, ticket == generation, let latest, source.agrees(with: latest, x: x, y: y),
-              spatial == nil || !latest.changed(from:source) else { return 0 }
+        guard !closed, ticket == generation, let latest, source.agrees(with: latest, x: x, y: y) else { return 0 }
         let at = CACurrentMediaTime()
         if let limit=deadline(), at >= limit { return 0 }
         if let route, let owner {
