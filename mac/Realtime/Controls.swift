@@ -189,7 +189,11 @@ import AppKit
 
     private override init() {
         super.init()
-        panel.title = "Mimi · 实时视觉 V3"
+        if let revision = Bundle.main.object(forInfoDictionaryKey:"MimiSourceRevision") as? String {
+            panel.title = "Mimi Dev · 实时视觉 V3 · " + revision.prefix(7)
+        } else {
+            panel.title = "Mimi · 实时视觉 V3"
+        }
         panel.isReleasedWhenClosed = false
         panel.isRestorable = false
         panel.delegate = self

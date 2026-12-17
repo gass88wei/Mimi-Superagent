@@ -142,3 +142,9 @@ PYTHONPATH=backend:. python3 -m tools.realtime.pipeline_probe --runs 30 --paired
 所有实际任务均从「实时操作」输入用户目标。计分器独立运行，不向产品注入目标、工具选择或截止时间。旧双峰成绩只描述专用追踪器，撤回其作为通用 GUI 性能或对比 Skydive 的依据。离线运行 `bash mac/RealtimeTests/run.sh` 可验证调度和传输，不能证明通用任务完成率。
 
 [按原始 14 节逐项核对的离线证据与未验收项](../history/realtime-vision-v3-20261217/semantic/README.md)
+
+## 本机开发版
+
+开发版只有一个启动路径 `/Applications/Mimi Dev.app` 和一个标识 `org.mimi.superagent.dev`。在仓库根目录运行 `python3 mac/dev.py status` 校验签名并查看提交，运行 `python3 mac/dev.py open` 启动。实时视觉窗口标题显示源码提交前七位。不要用临时目录里的 Mimi.app 做日常启动或系统授权。
+
+退出开发版后运行 `python3 mac/dev.py install`。脚本要求唯一可用的 Developer ID Application 身份、已提交的构建输入和可写的应用目录。它在同一卷构建并验证签名，校验旧包属于同一团队，再原子交换目录。旧包归档为隐藏的 .previous 目录。此命令仅用于本机构建，不做公证、生产发布或系统权限迁移。旧临时签名版的录屏和辅助功能授权不自动移交。实时视觉仍使用原登录钥匙串服务，系统可能要求确认新应用访问。开发版不注册正式版 URL 协议。
